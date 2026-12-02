@@ -6,7 +6,7 @@
 > visionOS host: Metal rendering, Compositor Services, ARKit hands and room, and controller input.
 > All credit for the original idea and design goes to him.
 
-<!-- TODO(video): demo GIF / video -->
+<p align="center"><img src="media/demo.gif" width="600" alt="Reaching into the game window on Apple Vision Pro, picking Mario up and setting him down on a real floor, where he runs around"></p>
 
 A window onto Super Mario 64 floats in your room. Look into it, play the whole game with a controller, reach in
 with your hand, pick Mario up and put him down on your real floor or table, where he runs around and jumps back in.
