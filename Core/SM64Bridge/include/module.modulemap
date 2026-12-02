@@ -1,0 +1,4 @@
+module SM64Game {
+    header "sm64_bridge.h"
+    export *
+}

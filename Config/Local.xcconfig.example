@@ -1,0 +1,11 @@
+// Copy this file to Config/Local.xcconfig (gitignored) and fill in your own values.
+// ./build.sh writes this file for you from --team / --bundle-prefix.
+
+// A reverse-DNS prefix you own; the apps become <prefix>.vision and <prefix>.mac
+BUNDLE_ID_PREFIX = com.example.mario64mr
+// Your Apple Developer Team ID (Xcode > Settings > Accounts)
+DEVELOPMENT_TEAM =
+
+// 1 = bundle build/base.zip inside the app (no import step on the headset).
+// 0 = import base.zip on the headset (Files / AirDrop) from the app's launcher window.
+MARIO_EMBED_DATA = 1

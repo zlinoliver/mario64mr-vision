@@ -1,0 +1,6 @@
+// Base configuration committed to git. Local overrides go in Config/Local.xcconfig (gitignored).
+BUNDLE_ID_PREFIX = com.example.mario64mr
+DEVELOPMENT_TEAM =
+MARIO_EMBED_DATA = 0
+
+#include? "Local.xcconfig"

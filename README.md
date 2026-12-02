@@ -1,0 +1,113 @@
+# Mario 64 MR Vision
+
+> **A native Apple Vision Pro port of [Mario 64 MR](https://github.com/lucas-martinic/mario64mr) by
+> [Lucas Martinic](https://lucasmartinic.com)** ([X @lucas_martinic](https://x.com/lucas_martinic)).
+> The game runs on his native code, title screen, room-carry and diorama work. This repository adds the
+> visionOS host: Metal rendering, Compositor Services, ARKit hands and room, and controller input.
+> All credit for the original idea and design goes to him.
+
+<!-- TODO(video): demo GIF / video -->
+
+A window onto Super Mario 64 floats in your room. Look into it, play the whole game with a controller, reach in
+with your hand, pick Mario up and put him down on your real floor or table, where he runs around and jumps back in.
+
+**The app contains none of Nintendo's game: no data and no code.** You build it on your own Mac from your own
+copy of Super Mario 64 (US), and install it on your own headset. No prebuilt app is distributed: the game logic
+is compiled into the app, so a prebuilt app would contain code built from the decompilation.
+
+## Features
+
+- **The window**: a portal onto the game, placed at eye height in front of you. Pinch its border to move it,
+  pinch with both hands to resize and turn it.
+- **The title screen**: the original Goddard code. Reach into the window and pinch Mario's face to stretch it.
+- **The whole game**, at the PC port's 60 fps, interpolated to the headset's 90/100/120 Hz.
+- **Mario out in your room**: pinch him (or pinch where you see him through the window), pull him out and let go
+  above your floor or table. He runs on your real furniture using the room mesh ARKit scans, the stick follows
+  your view direction, and he walks back into the window when he reaches it.
+- **Tabletop mode**: the whole level shrunk onto a pedestal on your table (from the launcher window; levels only).
+- **Options** in the game's pause menu (R on the pause screen): texture filtering, foveation, sound, HUD.
+
+## You need
+
+- An **Apple Vision Pro** on visionOS 26 or later (developed and tested on an M5 Vision Pro, visionOS 27),
+  with Developer Mode on.
+- A **Mac** (Apple silicon) with **Xcode 26** or later, including the visionOS platform, plus
+  [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), `git`, `make` and `python3`.
+- An **Apple Developer account**. A paid account is recommended. Free accounts can sign it too, but the app expires
+  after 7 days.
+- A **game controller** paired with the headset, for example PlayStation VR2 Sense or any controller visionOS
+  supports.
+- Your own **Super Mario 64 (USA)** ROM: `.z64`, `.n64` or `.v64`, with SHA-1
+  `9bef1128717f958171a4afac3ed78ee2bb4e86ce`.
+- About 4 GB of free disk space and an internet connection: the build downloads Mario 64 MR and sm64ex at pinned
+  revisions.
+
+## Build and install
+
+```bash
+git clone <this repository>
+cd <this repository>
+./build.sh --rom "/path/to/Super Mario 64 (USA).z64" \
+           --team <YOUR_TEAM_ID> \
+           --bundle-prefix com.yourname.mario64mr \
+           --install <DEVICE_UDID>
+```
+
+- `--team`: your Apple Developer Team ID (Xcode > Settings > Accounts).
+- `--bundle-prefix`: any reverse-DNS prefix you own. The app becomes `<prefix>.vision`.
+- `--install`: optional. The headset must be paired with your Mac (Xcode > Window > Devices and Simulators).
+  Find its UDID with `xcrun devicectl list devices`.
+- The first run takes several minutes: it extracts assets from your ROM and compiles the game three times
+  (visionOS, visionOS Simulator, macOS). Later app-only rebuilds: `./build.sh --skip-game`.
+- By default the game assets (`build/base.zip`) are bundled into the app. With `--embed-data 0` they are not,
+  and you import `build/base.zip` on the headset instead, via AirDrop or the Files app, from the app's launcher
+  window. See [tools/README_BASE_ZIP.md](tools/README_BASE_ZIP.md).
+
+Everything ROM-derived stays in `build/` (gitignored). Never commit or share it.
+
+## Playing
+
+| | |
+|---|---|
+| Open the window | Launch the app, then **Enter Immersive Space** in the launcher window |
+| Move / resize the window | Pinch its white border with one hand to drag, or with both hands to resize and turn |
+| Play | The controller: left stick moves, A/B/Z/R/Start as on the N64, right stick is the C buttons |
+| Title screen | Reach into the window and pinch Mario's face; pinch also presses A on the title and file-select screens |
+| Take Mario out | Pinch Mario, or pinch where you see him through the window, pull your hand out of the window and let go above a floor or table |
+| Pick him up again | Pinch him in the room |
+| Back into the game | Walk him into the window, or carry him back in and let go |
+| Tabletop mode | **Tabletop Mode** in the launcher window (inside a level) |
+| Leave | Press the Digital Crown, or **Exit Immersive Space** |
+
+The headset needs permission for hand tracking and world sensing the first time you use them. Scan your room
+by looking around, so that Mario has a floor to stand on.
+
+## Known issues
+
+- Tabletop mode: some ground and water near the camera can be missing, showing the pedestal underneath.
+- Title screen: the white glove cursor can sit slightly off your finger. Grabbing follows your fingertip.
+- Updating the room mesh costs some milliseconds on the game thread. While Mario is in the room it is refreshed
+  every few seconds, which can cause an occasional dropped frame.
+- Anti-aliasing (MSAA) is not implemented yet, so the option is hidden in the menu.
+
+## How it works
+
+The game is sm64ex with Mario 64 MR's patches, compiled as a static library for visionOS. A 30 Hz game thread
+ticks it and captures each frame's draw batches. These are interpolated to the display rate and rendered with
+Metal into a Compositor Services layer: the game world is placed behind a stencil-masked window in your room,
+with reverse-Z depth written for the compositor. ARKit provides the head pose, hand skeletons, the scene mesh and
+planes. The room mesh is fed to the game as collision so that Mario can run on your furniture.
+See [UPSTREAM.md](UPSTREAM.md) for the pinned upstream revisions.
+
+## Credits and license
+
+- Vision Pro port by **zlinoliver** ([X @zlinoliver](https://x.com/zlinoliver)).
+- [Mario 64 MR](https://github.com/lucas-martinic/mario64mr) by **Lucas Martinic** ([X @lucas_martinic](https://x.com/lucas_martinic)), which this port is built on.
+- [sm64ex](https://github.com/sm64pc/sm64ex), the [SM64 decompilation](https://github.com/n64decomp/sm64) and
+  [libsm64](https://github.com/libsm64/libsm64).
+
+This repository's own code is under the [MIT License](LICENSE). Third-party licenses:
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Super Mario 64 and Mario are trademarks of Nintendo. This is an unofficial fan project, not affiliated with or
+endorsed by Nintendo or Apple.

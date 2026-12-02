@@ -1,0 +1,1683 @@
+import ARKit
+import CompositorServices
+import Foundation
+import Metal
+import SwiftUI
+import simd
+
+enum PortalRuntimeFlags {
+    /// Parsed ONCE at startup from launch arguments, environment, and Documents/mario-env.txt.
+    /// Never performs file I/O inside the render loop (Fix #1).
+    private static let cachedTokens: Set<String> = {
+        var tokens: Set<String> = []
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return tokens
+        }
+        let envURL = docs.appendingPathComponent("mario-env.txt")
+        guard let text = try? String(contentsOf: envURL, encoding: .utf8) else { return tokens }
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            tokens.insert(line)
+        }
+        return tokens
+    }()
+
+    static let forceDepthCopyFallback: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--force-depth-copy") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_FORCE_DEPTH_COPY"] == "1" { return true }
+        return cachedTokens.contains("MARIO_FORCE_DEPTH_COPY=1") || cachedTokens.contains("force-depth-copy")
+    }()
+
+    static let disableFoveation: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--disable-foveation") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_DISABLE_FOVEATION"] == "1" { return true }
+        return cachedTokens.contains("MARIO_DISABLE_FOVEATION=1") || cachedTokens.contains("disable-foveation")
+    }()
+
+    static let useWallClockForSnapshot: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--snapshot-by-now") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_SNAPSHOT_BY_NOW"] == "1" { return true }
+        return cachedTokens.contains("MARIO_SNAPSHOT_BY_NOW=1")
+    }()
+
+    static let disableRoomCarry: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--disable-room-carry") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_DISABLE_ROOM_CARRY"] == "1" { return true }
+        return cachedTokens.contains("MARIO_DISABLE_ROOM_CARRY=1") || cachedTokens.contains("disable-room-carry")
+    }()
+
+    static let disableDiorama: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--disable-diorama") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_DISABLE_DIORAMA"] == "1" { return true }
+        return cachedTokens.contains("MARIO_DISABLE_DIORAMA=1") || cachedTokens.contains("disable-diorama")
+    }()
+
+    static let disableMenuHands: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--disable-menu-hands") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_DISABLE_MENU_HANDS"] == "1" { return true }
+        return cachedTokens.contains("MARIO_DISABLE_MENU_HANDS=1") || cachedTokens.contains("disable-menu-hands")
+    }()
+
+    static let disableOptions: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--disable-options") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_DISABLE_OPTIONS"] == "1" { return true }
+        return cachedTokens.contains("MARIO_DISABLE_OPTIONS=1") || cachedTokens.contains("disable-options")
+    }()
+}
+
+struct PortalLayerConfiguration: CompositorLayerConfiguration {
+    nonisolated(unsafe) static var directDepthStencil = false
+    let optionsManager: SM64OptionsManager?
+
+    init(optionsManager: SM64OptionsManager? = nil) {
+        self.optionsManager = optionsManager
+    }
+
+    static var canAmplify: Bool {
+        MTLCreateSystemDefaultDevice()?.supportsVertexAmplificationCount(2) ?? false
+    }
+
+    func makeConfiguration(
+        capabilities: LayerRenderer.Capabilities,
+        configuration: inout LayerRenderer.Configuration
+    ) {
+        configuration.colorFormat = .bgra8Unorm_srgb
+
+        let forcedFallback = PortalRuntimeFlags.forceDepthCopyFallback
+        let supportedDepths = capabilities.supportedDepthFormats
+        let supportsCombinedDS = !forcedFallback && supportedDepths.contains(.depth32Float_stencil8)
+        Self.directDepthStencil = supportsCombinedDS
+        configuration.depthFormat = supportsCombinedDS ? .depth32Float_stencil8 : .depth32Float
+
+        let wantFoveate = PortalRuntimeFlags.disableOptions ? true : (optionsManager?.foveationEnabled ?? true)
+        let foveate = wantFoveate && !PortalRuntimeFlags.disableFoveation && capabilities.supportsFoveation && Self.canAmplify
+        configuration.isFoveationEnabled = foveate
+        if foveate {
+            configuration.maxRenderQuality = .init(1.0)
+        }
+        optionsManager?.noteAppliedFoveation(foveate)
+
+        let layouts = capabilities.supportedLayouts(options: foveate ? [.foveationEnabled] : [])
+        configuration.layout = layouts.contains(.layered) ? .layered : .dedicated
+
+        let depthModeDesc = supportsCombinedDS
+            ? "direct depth32Float_stencil8"
+            : (forcedFallback ? "FORCED depth-copy fallback -> depth32Float" : "depth-copy fallback -> depth32Float")
+        NSLog(
+            "[cp] Configured CompositorLayer: color=%lu depth=%lu (%@) foveation=%d layout=%@",
+            configuration.colorFormat.rawValue,
+            configuration.depthFormat.rawValue,
+            depthModeDesc,
+            foveate ? 1 : 0,
+            configuration.layout == .layered ? "layered" : "dedicated"
+        )
+    }
+}
+
+private extension Duration {
+    var timeInterval: TimeInterval {
+        let c = components
+        return TimeInterval(c.seconds) + TimeInterval(c.attoseconds) * 1e-18
+    }
+}
+
+/// Drives the visionOS Compositor Services render loop for the mixed-reality stereo portal window.
+final class PortalCompositor: @unchecked Sendable {
+    private let layerRenderer: LayerRenderer
+    private let gameLoop: GameLoop
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let snapshotRenderer: SnapshotRenderer
+    private let worldRenderer: WorldSpaceRenderer
+
+    private let arSession = ARKitSession()
+    private let worldTracking = WorldTrackingProvider()
+    private let handTracker = HandTracker()
+    private let roomMeshManager: RoomMeshManager
+    private var roomSpace = RoomCoordinateSpace()
+    private var renderThread: Thread?
+
+    // Used only when capabilities.supportedDepthFormats does not include .depth32Float_stencil8
+    private var privateDepthStencilTexture: MTLTexture?
+    private var depthCopyPipeline2D: MTLRenderPipelineState?
+    private var depthCopyPipelineArray: MTLRenderPipelineState?
+    private let depthCopyDepthState: MTLDepthStencilState
+
+    private var hostFromWindow: simd_float4x4?
+    /// Preserved from initial window placement so floor height updates never shift the room origin to a dragged window (Fix #5).
+    private var initialWindowTransform: simd_float4x4?
+    private var windowWidth: Float = 1.0
+    private var windowHeight: Float { windowWidth * 9.0 / 16.0 }
+    private let minWindowWidth: Float = 0.5
+    private let maxWindowWidth: Float = 4.0
+    private let wallClockDelaySeconds: Double = 0.012
+
+    // Fix #7: Measured display frame interval & adaptive snapshot selection delay
+    private var prevPresentationTime: TimeInterval?
+    private var recentFrameIntervals: [Double] = []
+    private var measuredMedianFrameDt: Double = 1.0 / 90.0
+    private var smoothedLeadSeconds: Double = 0.033
+    private var hasSmoothedLead: Bool = false
+    private var lastComputedDelayMs: Double = 45.0
+
+    // B2: Hand gesture state for moving & scaling the portal window
+    private enum WindowGesture {
+        case none
+        case singleHand(isLeft: Bool, grabOffset: SIMD3<Float>)
+        case twoHand(startSpan: Float, startWidth: Float, startCenterOffset: SIMD3<Float>)
+    }
+    private var windowGesture: WindowGesture = .none
+    private var isBorderHighlighted = false
+
+    // B3: Head-inside-window traversal state with hysteresis
+    private var isHeadInsideWindow = false
+    private var prevHeadLocalZ: Float?
+    private var headEnterCount: Int = 0
+    private var headExitCount: Int = 0
+
+    // B4 / Fix #6: Pure-Swift CarryController state machine
+    private let roomCarryEnabled: Bool
+    private let carryController = CarryController()
+    private var lifecycleTracker = LayerLifecycleTracker()
+
+    // Stage 4 Part A: Tabletop Diorama mode (can be disabled via --disable-diorama)
+    private var modeLock = os_unfair_lock_s()
+    private var _displayMode: PortalDisplayMode = .portal
+    private var appliedDrawFar: Bool = false
+    private let dioramaController = DioramaController()
+    private let pedestalTriangles: [SIMD3<Float>] = DioramaController.buildPedestalTriangles()
+
+    var displayMode: PortalDisplayMode {
+        os_unfair_lock_lock(&modeLock)
+        let m = _displayMode
+        os_unfair_lock_unlock(&modeLock)
+        return m
+    }
+
+    func setDisplayMode(_ mode: PortalDisplayMode) {
+        let target: PortalDisplayMode = PortalRuntimeFlags.disableDiorama ? .portal : mode
+        os_unfair_lock_lock(&modeLock)
+        let changed = (_displayMode != target)
+        _displayMode = target
+        os_unfair_lock_unlock(&modeLock)
+        if changed {
+            NSLog("[cp] Switching display mode -> %@", target.rawValue)
+            if target == .diorama {
+                dioramaController.resetPlacement()
+                let resetCmds = carryController.reset(reason: "switch_to_diorama")
+                gameLoop.dispatch(resetCmds)
+                let wantDrawFar = PortalRuntimeFlags.disableOptions ? true : (gameLoop.optionsManager?.dioramaDrawFar ?? true)
+                gameLoop.enqueue { bridge in
+                    bridge.setDrawFar(enabled: wantDrawFar)
+                }
+                appliedDrawFar = wantDrawFar
+            } else {
+                gameLoop.enqueue { bridge in
+                    bridge.setDrawFar(enabled: false)
+                }
+                appliedDrawFar = false
+            }
+        }
+    }
+
+    // Telemetry
+    private var lastGameSequence: UInt64 = 0
+    private var statsStart = MachClock.nowSeconds()
+    private var windowDisplayFrames: UInt64 = 0
+    private var windowNewGameFrames: UInt64 = 0
+    private var windowRepeatedGameFrames: UInt64 = 0
+    private var windowSkippedGameFrames: UInt64 = 0
+    private var windowDroppedBatches: UInt64 = 0
+    private var totalDisplayFrames: UInt64 = 0
+    private var lastPresentationLeadMs: Double = 0
+
+    private let onInvalidated: (() -> Void)?
+
+    init?(
+        layerRenderer: LayerRenderer,
+        gameLoop: GameLoop,
+        baseZipURL: URL?,
+        onRoomStatus: ((String) -> Void)? = nil,
+        onInvalidated: (() -> Void)? = nil
+    ) {
+        self.layerRenderer = layerRenderer
+        self.gameLoop = gameLoop
+        self.onInvalidated = onInvalidated
+        self.roomCarryEnabled = !PortalRuntimeFlags.disableRoomCarry
+        self.roomMeshManager = RoomMeshManager(gameLoop: gameLoop) { msg, _ in
+            onRoomStatus?(msg)
+        }
+        let dev = layerRenderer.device
+        self.device = dev
+        guard let queue = dev.makeCommandQueue(),
+              let snap = SnapshotRenderer(device: dev, precompileColorFormat: layerRenderer.configuration.colorFormat),
+              let world = WorldSpaceRenderer(snapshotRenderer: snap, baseZipURL: baseZipURL) else {
+            return nil
+        }
+        self.commandQueue = queue
+        self.snapshotRenderer = snap
+        self.worldRenderer = world
+
+        let dcDS = MTLDepthStencilDescriptor()
+        dcDS.depthCompareFunction = .always
+        dcDS.isDepthWriteEnabled = true
+        guard let dsState = dev.makeDepthStencilState(descriptor: dcDS) else { return nil }
+        self.depthCopyDepthState = dsState
+
+        if !PortalRuntimeFlags.disableOptions, let opts = gameLoop.optionsManager {
+            opts.onBringBackRequested = { [weak self] in
+                self?.carryController.requestReturnToGame()
+            }
+        }
+    }
+
+    func start() {
+        Task {
+            var providers: [any DataProvider] = []
+            if WorldTrackingProvider.isSupported {
+                providers.append(worldTracking)
+            }
+            if handTracker.isSupported {
+                providers.append(handTracker.provider)
+            }
+            let roomProviders = roomCarryEnabled ? roomMeshManager.supportedProviders : []
+            providers.append(contentsOf: roomProviders)
+
+            if !providers.isEmpty {
+                do {
+                    try await arSession.run(providers)
+                    if handTracker.isSupported {
+                        handTracker.startListening()
+                    }
+                    if roomCarryEnabled {
+                        let sceneOK = SceneReconstructionProvider.isSupported
+                        let planeOK = PlaneDetectionProvider.isSupported
+                        roomMeshManager.startListening(sceneSupported: sceneOK, planeSupported: planeOK)
+                    } else {
+                        roomMeshManager.markUnavailable(reason: "Room carry disabled (--disable-room-carry)")
+                    }
+                    NSLog("[cp] ARKit session started (world=%d, hands=%d, scene=%d, planes=%d)",
+                          WorldTrackingProvider.isSupported ? 1 : 0,
+                          handTracker.isSupported ? 1 : 0,
+                          (roomCarryEnabled && SceneReconstructionProvider.isSupported) ? 1 : 0,
+                          (roomCarryEnabled && PlaneDetectionProvider.isSupported) ? 1 : 0)
+                } catch {
+                    // Fallback: run without room providers if world sensing permission was denied
+                    NSLog("[cp] Full ARKit session failed (\(error)); retrying without room scanning")
+                    roomMeshManager.markUnavailable(reason: "World sensing denied or unavailable (Mario returns to game on release)")
+                    var fallback: [any DataProvider] = []
+                    if WorldTrackingProvider.isSupported { fallback.append(worldTracking) }
+                    if handTracker.isSupported { fallback.append(handTracker.provider) }
+                    if !fallback.isEmpty {
+                        do {
+                            try await arSession.run(fallback)
+                            if handTracker.isSupported { handTracker.startListening() }
+                        } catch {
+                            NSLog("[cp] Fallback ARKit session failed: \(error)")
+                        }
+                    }
+                }
+            } else {
+                roomMeshManager.markUnavailable(reason: "ARKit providers not supported on this device")
+                NSLog("[cp] ARKit providers not supported; using default head pose")
+            }
+        }
+
+        let thread = Thread { [weak self] in
+            self?.renderLoop()
+        }
+        thread.name = "SM64CompositorRenderThread"
+        thread.qualityOfService = .userInteractive
+        self.renderThread = thread
+        thread.start()
+    }
+
+    private func ensurePrivateDepthStencilTexture(matching depthTex: MTLTexture) -> MTLTexture? {
+        if let ds = privateDepthStencilTexture,
+           ds.width == depthTex.width,
+           ds.height == depthTex.height,
+           ds.arrayLength == depthTex.arrayLength,
+           ds.textureType == depthTex.textureType {
+            return ds
+        }
+        let desc = MTLTextureDescriptor()
+        desc.textureType = depthTex.textureType
+        desc.pixelFormat = .depth32Float_stencil8
+        desc.width = depthTex.width
+        desc.height = depthTex.height
+        desc.arrayLength = depthTex.arrayLength
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        privateDepthStencilTexture = device.makeTexture(descriptor: desc)
+        return privateDepthStencilTexture
+    }
+
+    private func getDepthCopyPipeline(isArray: Bool, depthFormat: MTLPixelFormat, colorFormat: MTLPixelFormat, ampCount: Int) -> MTLRenderPipelineState? {
+        if isArray, let p = depthCopyPipelineArray { return p }
+        if !isArray, let p = depthCopyPipeline2D { return p }
+
+        let texDecl = isArray ? "depth2d_array<float> srcDepth [[texture(0)]]" : "depth2d<float> srcDepth [[texture(0)]]"
+        let ampParam = isArray ? ", ushort ampId [[amplification_id]]" : ""
+        let sliceField = isArray ? "    uint slice;\n" : ""
+        let sliceAssign = isArray ? "    out.slice = ampId;\n" : ""
+        let sampleExpr = isArray ? "srcDepth.read(uint2(in.position.xy), in.slice)" : "srcDepth.read(uint2(in.position.xy))"
+
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        struct DCOut {
+            float4 position [[position]];
+        \(sliceField)};
+
+        struct DCFragOut {
+            float depth [[depth(any)]];
+        };
+
+        vertex DCOut dc_vs(uint vid [[vertex_id]]\(ampParam)) {
+            const float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+            DCOut out;
+            out.position = float4(pos[vid], 0.0, 1.0);
+        \(sliceAssign)    return out;
+        }
+
+        fragment DCFragOut dc_fs(DCOut in [[stage_in]], \(texDecl)) {
+            DCFragOut o;
+            o.depth = \(sampleExpr);
+            return o;
+        }
+        """
+        do {
+            let lib = try device.makeLibrary(source: src, options: nil)
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = lib.makeFunction(name: "dc_vs")
+            desc.fragmentFunction = lib.makeFunction(name: "dc_fs")
+            desc.colorAttachments[0].pixelFormat = colorFormat
+            desc.colorAttachments[0].writeMask = []
+            desc.depthAttachmentPixelFormat = depthFormat
+            if isArray && ampCount > 1 {
+                desc.maxVertexAmplificationCount = ampCount
+            }
+            let pipe = try device.makeRenderPipelineState(descriptor: desc)
+            if isArray { depthCopyPipelineArray = pipe } else { depthCopyPipeline2D = pipe }
+            return pipe
+        } catch {
+            NSLog("[cp] Failed to compile depth copy pipeline: \(error)")
+            return nil
+        }
+    }
+
+    private func encodeDepthCopyPass(
+        commandBuffer: MTLCommandBuffer,
+        srcDepthStencil: MTLTexture,
+        dstColor: MTLTexture,
+        dstDepth: MTLTexture,
+        views: [LayerRenderer.Drawable.View],
+        rasterizationRateMap: MTLRasterizationRateMap?,
+        isLayered: Bool,
+        sliceIndex: Int = 0
+    ) {
+        let isArray = isLayered && views.count > 1
+        guard let pipe = getDepthCopyPipeline(
+            isArray: isArray,
+            depthFormat: dstDepth.pixelFormat,
+            colorFormat: dstColor.pixelFormat,
+            ampCount: isArray ? views.count : 1
+        ) else { return }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = dstColor
+        pass.colorAttachments[0].loadAction = .load
+        pass.colorAttachments[0].storeAction = .store
+        if !isArray { pass.colorAttachments[0].slice = sliceIndex }
+
+        pass.depthAttachment.texture = dstDepth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .store
+        pass.depthAttachment.clearDepth = 0.0
+        if !isArray { pass.depthAttachment.slice = sliceIndex }
+
+        if isArray {
+            pass.renderTargetArrayLength = views.count
+            pass.rasterizationRateMap = rasterizationRateMap
+        }
+
+        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        defer { enc.endEncoding() }
+
+        if isArray {
+            enc.setViewports(views.map { $0.textureMap.viewport })
+            var mappings = (0..<views.count).map { idx in
+                MTLVertexAmplificationViewMapping(
+                    viewportArrayIndexOffset: UInt32(idx),
+                    renderTargetArrayIndexOffset: UInt32(views[idx].textureMap.sliceIndex)
+                )
+            }
+            enc.setVertexAmplificationCount(views.count, viewMappings: &mappings)
+        } else {
+            enc.setViewport(views[0].textureMap.viewport)
+        }
+
+        enc.setRenderPipelineState(pipe)
+        enc.setDepthStencilState(depthCopyDepthState)
+        enc.setFragmentTexture(srcDepthStencil, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    private func placeWindowInFrontOf(head: simd_float4x4) -> simd_float4x4 {
+        let headPos = SIMD3<Float>(head.columns.3.x, head.columns.3.y, head.columns.3.z)
+        var forward = SIMD3<Float>(-head.columns.2.x, 0, -head.columns.2.z)
+        let len = simd_length(forward)
+        if len < 1e-4 {
+            forward = SIMD3<Float>(0, 0, -1)
+        } else {
+            forward /= len
+        }
+        let windowCenter = headPos + forward * 1.2
+        let zAxis = -forward
+        let yAxis = SIMD3<Float>(0, 1, 0)
+        let xAxis = simd_normalize(simd_cross(yAxis, zAxis))
+        return simd_float4x4(
+            SIMD4<Float>(xAxis.x, xAxis.y, xAxis.z, 0),
+            SIMD4<Float>(yAxis.x, yAxis.y, yAxis.z, 0),
+            SIMD4<Float>(zAxis.x, zAxis.y, zAxis.z, 0),
+            SIMD4<Float>(windowCenter.x, windowCenter.y, windowCenter.z, 1)
+        )
+    }
+
+    private func defaultHeadPose() -> simd_float4x4 {
+        var m = matrix_identity_float4x4
+        m.columns.3 = SIMD4<Float>(0, 1.4, 0, 1)
+        return m
+    }
+
+    private func makeYawFacingTransform(center: SIMD3<Float>, targetPos: SIMD3<Float>) -> simd_float4x4 {
+        var zAxis = SIMD3<Float>(targetPos.x - center.x, 0, targetPos.z - center.z)
+        let len = simd_length(zAxis)
+        if len < 1e-4 {
+            zAxis = SIMD3<Float>(0, 0, 1)
+        } else {
+            zAxis /= len
+        }
+        let yAxis = SIMD3<Float>(0, 1, 0)
+        let xAxis = simd_normalize(simd_cross(yAxis, zAxis))
+        return simd_float4x4(
+            SIMD4<Float>(xAxis.x, xAxis.y, xAxis.z, 0),
+            SIMD4<Float>(yAxis.x, yAxis.y, yAxis.z, 0),
+            SIMD4<Float>(zAxis.x, zAxis.y, zAxis.z, 0),
+            SIMD4<Float>(center.x, center.y, center.z, 1)
+        )
+    }
+
+    private func makeTwoHandYawTransform(center: SIMD3<Float>, leftPos: SIMD3<Float>, rightPos: SIMD3<Float>, headPos: SIMD3<Float>) -> simd_float4x4 {
+        var xAxis = SIMD3<Float>(rightPos.x - leftPos.x, 0, rightPos.z - leftPos.z)
+        let len = simd_length(xAxis)
+        if len < 1e-4 {
+            return makeYawFacingTransform(center: center, targetPos: headPos)
+        }
+        xAxis /= len
+        let yAxis = SIMD3<Float>(0, 1, 0)
+        var zAxis = simd_normalize(simd_cross(xAxis, yAxis))
+        // Keep the front face of the window oriented toward the user
+        let toHead = SIMD3<Float>(headPos.x - center.x, 0, headPos.z - center.z)
+        if simd_dot(zAxis, toHead) < 0 {
+            zAxis = -zAxis
+            xAxis = -xAxis
+        }
+        return simd_float4x4(
+            SIMD4<Float>(xAxis.x, xAxis.y, xAxis.z, 0),
+            SIMD4<Float>(yAxis.x, yAxis.y, yAxis.z, 0),
+            SIMD4<Float>(zAxis.x, zAxis.y, zAxis.z, 0),
+            SIMD4<Float>(center.x, center.y, center.z, 1)
+        )
+    }
+
+    private func isNearWindowBorder(worldPoint: SIMD3<Float>, windowTransform: simd_float4x4) -> Bool {
+        let local4 = windowTransform.inverse * SIMD4<Float>(worldPoint.x, worldPoint.y, worldPoint.z, 1)
+        let ax = abs(local4.x)
+        let ay = abs(local4.y)
+        let az = abs(local4.z)
+        guard az <= 0.12 else { return false }
+        let hw = windowWidth * 0.5
+        let hh = windowHeight * 0.5
+        let inOuter = (ax <= hw + 0.09) && (ay <= hh + 0.09)
+        let inInner = (ax < max(0, hw - 0.06)) && (ay < max(0, hh - 0.06))
+        return inOuter && !inInner
+    }
+
+    private func updateHandGestures(headPose: simd_float4x4, hands: HandTrackingSnapshot) {
+        guard var winTransform = hostFromWindow else { return }
+        if carryController.grabbingLeft != nil {
+            windowGesture = .none
+            isBorderHighlighted = false
+            return
+        }
+        let leftPinch = hands.left.isTracked && hands.left.isPinching
+        let rightPinch = hands.right.isTracked && hands.right.isPinching
+        let headPos = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
+        let winCenter = SIMD3<Float>(winTransform.columns.3.x, winTransform.columns.3.y, winTransform.columns.3.z)
+
+        if leftPinch && rightPinch {
+            let lPos = hands.left.pinchPosition
+            let rPos = hands.right.pinchPosition
+            let span = max(0.05, simd_length(rPos - lPos))
+            let mid = (lPos + rPos) * 0.5
+
+            switch windowGesture {
+            case .twoHand(let startSpan, let startWidth, let startCenterOffset):
+                let ratio = span / startSpan
+                let newWidth = min(maxWindowWidth, max(minWindowWidth, startWidth * ratio))
+                windowWidth = newWidth
+                let newCenter = mid + startCenterOffset * (newWidth / startWidth)
+                winTransform = makeTwoHandYawTransform(center: newCenter, leftPos: lPos, rightPos: rPos, headPos: headPos)
+                hostFromWindow = winTransform
+                isBorderHighlighted = true
+            case .singleHand, .none:
+                let nearBorder = isNearWindowBorder(worldPoint: lPos, windowTransform: winTransform)
+                    || isNearWindowBorder(worldPoint: rPos, windowTransform: winTransform)
+                if case .singleHand = windowGesture {
+                    windowGesture = .twoHand(startSpan: span, startWidth: windowWidth, startCenterOffset: winCenter - mid)
+                    isBorderHighlighted = true
+                } else if nearBorder {
+                    windowGesture = .twoHand(startSpan: span, startWidth: windowWidth, startCenterOffset: winCenter - mid)
+                    isBorderHighlighted = true
+                }
+            }
+            return
+        }
+
+        if leftPinch || rightPinch {
+            let isLeft = leftPinch
+            let pPos = isLeft ? hands.left.pinchPosition : hands.right.pinchPosition
+
+            switch windowGesture {
+            case .singleHand(let activeLeft, let grabOffset) where activeLeft == isLeft:
+                let newCenter = pPos + grabOffset
+                hostFromWindow = makeYawFacingTransform(center: newCenter, targetPos: headPos)
+                isBorderHighlighted = true
+            case .twoHand:
+                // Smoothly transition from two-hand back to single-hand drag
+                windowGesture = .singleHand(isLeft: isLeft, grabOffset: winCenter - pPos)
+                isBorderHighlighted = true
+            case .none, .singleHand:
+                if isNearWindowBorder(worldPoint: pPos, windowTransform: winTransform) {
+                    windowGesture = .singleHand(isLeft: isLeft, grabOffset: winCenter - pPos)
+                    isBorderHighlighted = true
+                } else {
+                    windowGesture = .none
+                    isBorderHighlighted = false
+                }
+            }
+            return
+        }
+
+        windowGesture = .none
+        isBorderHighlighted = false
+    }
+
+    private func updateHeadTraversal(headPose: simd_float4x4, windowTransform: simd_float4x4) {
+        let headPos4 = headPose.columns.3
+        let local4 = windowTransform.inverse * headPos4
+        let lx = local4.x
+        let ly = local4.y
+        let lz = local4.z
+        let hw = windowWidth * 0.5 + 0.05
+        let hh = windowHeight * 0.5 + 0.05
+
+        if !isHeadInsideWindow {
+            let crossedFromFront = (prevHeadLocalZ ?? 1.0) >= -0.02
+            if lz < -0.02 && lz > -0.40 && crossedFromFront && abs(lx) <= hw && abs(ly) <= hh {
+                isHeadInsideWindow = true
+                headEnterCount += 1
+                NSLog("[cp] Head ENTERED portal window (enter_count=%d, exit_count=%d, local=(%.2f, %.2f, %.2f))",
+                      headEnterCount, headExitCount, lx, ly, lz)
+            }
+        } else {
+            if lz > 0.04 {
+                isHeadInsideWindow = false
+                headExitCount += 1
+                NSLog("[cp] Head EXITED portal window (enter_count=%d, exit_count=%d, local=(%.2f, %.2f, %.2f))",
+                      headEnterCount, headExitCount, lx, ly, lz)
+            }
+        }
+        prevHeadLocalZ = lz
+    }
+
+    // MARK: - Stage 3 (B2/B3/B4): Room Coordinate Space & CarryController Dispatch
+
+    private func updateRoomAndHands(
+        headPose: simd_float4x4,
+        windowTransform: simd_float4x4,
+        mapping: SM64WorldMath.PortalMapping,
+        snapshot: FrameSnapshot,
+        hands: HandTrackingSnapshot,
+        now: Double
+    ) {
+        let headPos = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
+        let marioInRoom = (snapshot.carryMode >= 2)
+        let initWin = initialWindowTransform ?? windowTransform
+        var forceResubmit = false
+
+        // B2 & Fix #5: Initialize room origin from INITIAL window placement; update floor/scale only while Mario is in game
+        if !roomSpace.isInitialized {
+            let floorY = roomMeshManager.detectedFloorY ?? (headPos.y - 1.4)
+            roomSpace.initialize(fromInitialWindow: initWin, floorY: floorY, metersPerGameUnit: mapping.metersPerGameUnit)
+            forceResubmit = true
+            NSLog("[room] Initialized room space: floorY=%.2f m, s_room=%.6f m/unit, coverage=±%.2f m",
+                  floorY, roomSpace.metersPerGameUnit, roomSpace.coverageHalfExtentMeters)
+        } else if !marioInRoom && carryController.grabbingLeft == nil {
+            if let floorY = roomMeshManager.detectedFloorY,
+               abs(floorY - roomSpace.hostFromRoomMeters.columns.3.y) > 0.05 {
+                // Re-init using initialWindowTransform (Fix #5), not current dragged window, and force resubmit
+                roomSpace.initialize(fromInitialWindow: initWin, floorY: floorY, metersPerGameUnit: mapping.metersPerGameUnit)
+                forceResubmit = true
+                NSLog("[room] Updated room floorY=%.2f m (origin kept at initial window); forcing mesh resubmit", floorY)
+            } else {
+                let prevS = max(1e-6, roomSpace.metersPerGameUnit)
+                if abs(mapping.metersPerGameUnit - prevS) / prevS > 0.01 {
+                    roomSpace.metersPerGameUnit = mapping.metersPerGameUnit
+                    forceResubmit = true
+                    // s_room now follows the camera->Mario depth, so log only larger moves.
+                    if abs(roomSpace.metersPerGameUnit - lastLoggedRoomScale) / max(1e-6, lastLoggedRoomScale) > 0.10 {
+                        lastLoggedRoomScale = roomSpace.metersPerGameUnit
+                        NSLog("[room] Updated s_room=%.6f m/unit (coverage=±%.2f m)",
+                              roomSpace.metersPerGameUnit, roomSpace.coverageHalfExtentMeters)
+                    }
+                }
+            }
+        }
+
+        if snapshot.carryMode != lastLoggedCarryMode {
+            NSLog("[carry] carryMode %d -> %d (mario=(%.0f, %.0f, %.0f), grabbing=%d, room_tris=%d)",
+                  lastLoggedCarryMode, snapshot.carryMode,
+                  snapshot.marioPosition.x, snapshot.marioPosition.y, snapshot.marioPosition.z,
+                  carryController.grabbingLeft != nil ? 1 : 0, snapshot.roomSurfaceCount)
+            lastLoggedCarryMode = snapshot.carryMode
+        }
+
+        // Stick relative to the user's view while Mario runs in the room (the game's camera is frozen then).
+        if snapshot.carryMode == 3 {
+            gameLoop.setRoomStickMatrix(RoomStickMapping.matrix(
+                gameView: SM64WorldMath.matrixFromBridge(snapshot.camera),
+                roomFromHost: roomSpace.roomMetersFromHost,
+                headPose: headPose))
+        } else {
+            gameLoop.setRoomStickMatrix(nil)
+        }
+
+        roomMeshManager.updateContext(
+            roomSpace: roomSpace,
+            userHostPos: headPos,
+            marioInRoom: marioInRoom,
+            interactionActive: snapshot.carryMode >= 1 || carryController.grabbingLeft != nil,
+            forceResubmit: forceResubmit
+        )
+
+        guard roomCarryEnabled else { return }
+
+        let isDraggingWindow: Bool
+        if case .none = windowGesture { isDraggingWindow = false } else { isDraggingWindow = true }
+
+        let leftInput = CarryHandState(
+            isTracked: hands.left.isTracked,
+            isPinching: hands.left.isPinching,
+            pinchPosition: hands.left.pinchPosition,
+            palmCenter: hands.left.palmCenter,
+            palmPerimeter: hands.left.palmPerimeter
+        )
+        let rightInput = CarryHandState(
+            isTracked: hands.right.isTracked,
+            isPinching: hands.right.isPinching,
+            pinchPosition: hands.right.pinchPosition,
+            palmCenter: hands.right.palmCenter,
+            palmPerimeter: hands.right.palmPerimeter
+        )
+
+        let output = carryController.step(input: CarryInput(
+            windowTransform: windowTransform,
+            windowWidth: windowWidth,
+            windowHeight: windowHeight,
+            mapping: mapping,
+            roomSpace: roomSpace,
+            leftHand: leftInput,
+            rightHand: rightInput,
+            snapshot: snapshot,
+            isDraggingWindow: isDraggingWindow,
+            roomAvailable: roomMeshManager.isAvailable,
+            now: now,
+            headPosition: SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
+        ))
+
+        if output.didLockRoomScale {
+            roomSpace = output.updatedRoomSpace
+            NSLog("[carry] Locked s_room=%.6f m/unit on 1->2 crossing (coverage=±%.2f m)",
+                  roomSpace.metersPerGameUnit, roomSpace.coverageHalfExtentMeters)
+        }
+        gameLoop.dispatch(output.commands)
+    }
+
+    /// Stage 4 Part B: Projects hand pinch/index-tip onto the 16:9 portal window plane during stage 1 (Goddard
+    /// title face) and stage 2 (file select), mapping the central 4:3 region (aspectXScale = 0.75) to N64 320x240.
+    private func updateMenuHandCursor(
+        headPose: simd_float4x4,
+        virtualEyeDistance: Float,
+        windowTransform: simd_float4x4,
+        snapshot: FrameSnapshot,
+        hands: HandTrackingSnapshot
+    ) {
+        let isWindowGestureActive: Bool
+        if case .none = windowGesture { isWindowGestureActive = false } else { isWindowGestureActive = true }
+
+        guard !PortalRuntimeFlags.disableMenuHands,
+              !isWindowGestureActive,
+              (snapshot.stage == 1 || snapshot.stage == 2) else {
+            gameLoop.updateMenuCursor(enabled: false, x: 0, y: 0, depth: 0, pinchA: false)
+            return
+        }
+
+        let windowFromHost = windowTransform.inverse
+        let hw = windowWidth * 0.5
+        let hh = windowHeight * 0.5
+        let handDepthScale: Float = 1200.0 // SM64 Goddard depth units per meter in front of window
+
+        var bestHand: (cx: Float, cy: Float, depth: Float, pinching: Bool, distZ: Float)?
+        let headLocal4 = windowFromHost * headPose.columns.3
+        let headLocal = SIMD3<Float>(headLocal4.x, headLocal4.y, headLocal4.z)
+        for hand in [hands.right, hands.left] where hand.isTracked {
+            let pt = hand.isPinching ? hand.pinchPosition : hand.indexTip
+            let local = windowFromHost * SIMD4<Float>(pt.x, pt.y, pt.z, 1)
+            // The title head is drawn INSIDE the window, so people reach into it: accept hands from
+            // 30 cm in front of the plane to 60 cm behind it, and map them onto the window along the
+            // eye->hand ray so the cursor sits where the finger appears to be from the user's view.
+            guard local.z >= -0.60 && local.z <= 0.30 else { continue }
+            var px = local.x, py = local.y
+            if snapshot.stage == 1 && virtualEyeDistance > local.z + 0.02 {
+                // Title face: a 3D object the game picks from ITS camera, which sits at window-local
+                // (0, 0, d). Project the fingertip from there, so the point the finger touches on the
+                // face is the point the game grabs (projecting along the user's eye ray, 1.2 m away,
+                // picked a different spot of the face and most pinches missed).
+                let k = virtualEyeDistance / (virtualEyeDistance - local.z)
+                px = local.x * k
+                py = local.y * k
+            } else {
+                // File select: a flat menu on the window plane, so map along the user's view ray.
+                let dz = local.z - headLocal.z
+                if headLocal.z > 0.05 && abs(dz) > 1e-4 {
+                    let t = -headLocal.z / dz
+                    if t > 0 {
+                        px = headLocal.x + (local.x - headLocal.x) * t
+                        py = headLocal.y + (local.y - headLocal.y) * t
+                    }
+                }
+            }
+            guard abs(px) <= hw && abs(py) <= hh else { continue }
+            let ndcX = px / hw
+            let ndcY = py / hh
+            // Undo 16:9 aspect scaling (4/3 / 16/9 = 0.75) to recover N64 4:3 cursor [0..319] x [0..239]
+            let x43 = ndcX / SM64WorldMath.aspectXScale
+            let cx = min(319.0, max(0.0, 160.0 + x43 * 160.0))
+            let cy = min(239.0, max(0.0, 120.0 - ndcY * 120.0))
+            let depth = max(0.0, local.z) * handDepthScale
+            if bestHand == nil || hand.isPinching || (!bestHand!.pinching && local.z < bestHand!.distZ) {
+                bestHand = (cx, cy, depth, hand.isPinching, local.z)
+            }
+        }
+
+        if let h = bestHand {
+            gameLoop.updateMenuCursor(enabled: true, x: h.cx, y: h.cy, depth: h.depth, pinchA: h.pinching)
+        } else {
+            gameLoop.updateMenuCursor(enabled: false, x: 0, y: 0, depth: 0, pinchA: false)
+        }
+    }
+
+    private func firstPerspectiveProjection(in snapshot: FrameSnapshot) -> simd_float4x4 {
+        for i in 0..<snapshot.batches.count {
+            let p = SM64WorldMath.matrixFromBridge(snapshot.projections, offset: i * 16)
+            if SM64WorldMath.isPerspective(p) {
+                return p
+            }
+        }
+        return SM64WorldMath.perspectiveRH(fovyRadians: 45.0 * .pi / 180.0, aspect: 4.0 / 3.0, near: 100, far: 20000)
+    }
+
+    private func resetFrameTiming() {
+        prevPresentationTime = nil
+        hasSmoothedLead = false
+        statsStart = MachClock.nowSeconds()
+        windowDisplayFrames = 0
+        windowNewGameFrames = 0
+        windowRepeatedGameFrames = 0
+        windowSkippedGameFrames = 0
+        windowDroppedBatches = 0
+        windowGesture = .none
+    }
+
+    private func renderLoop() {
+        NSLog("[cp] Render loop started")
+        while true {
+            switch layerRenderer.state {
+            case .paused:
+                if lifecycleTracker.transition(to: .paused) == .resetAndPause {
+                    let resetCmds = carryController.reset(reason: "layer_paused")
+                    gameLoop.dispatch(resetCmds)
+                    gameLoop.pause()
+                    NSLog("[cp] LayerRenderer paused -> reset + GameLoop paused")
+                }
+                layerRenderer.waitUntilRunning()
+            case .running:
+                if lifecycleTracker.transition(to: .running) == .resumeAndResetTiming {
+                    resetFrameTiming()
+                    gameLoop.resume()
+                    NSLog("[cp] LayerRenderer running -> GameLoop resumed")
+                }
+                renderOneFrame()
+            case .invalidated:
+                _ = lifecycleTracker.transition(to: .invalidated)
+                NSLog("[cp] LayerRenderer invalidated; exiting render loop")
+                let resetCmds = carryController.reset(reason: "immersive_invalidated")
+                gameLoop.dispatch(resetCmds)
+                handTracker.stop()
+                roomMeshManager.stop()
+                arSession.stop()
+                onInvalidated?()
+                return
+            @unknown default:
+                return
+            }
+        }
+    }
+
+    private var lastExtraDrawableCount = 0
+    private var lastDeviceAnchor: DeviceAnchor?
+    private var nilAnchorFrames = 0
+    private var emptyDrawableFrames = 0
+    private var loggedDioramaDeferred = false
+    private var firstPlacementAttemptTime: Double?
+    private var referenceDistance: Float?
+    private var lastLoggedRoomScale: Float = 0
+    private var lastLoggedCarryMode: Int32 = 0
+    private var lastReferenceUpdate: Double = 0
+
+    private func renderOneFrame() {
+        guard let frame = layerRenderer.queryNextFrame() else { return }
+
+        frame.startUpdate()
+        frame.endUpdate()
+
+        guard let timing = frame.predictTiming() else { return }
+        LayerRenderer.Clock().wait(until: timing.optimalInputTime)
+
+        frame.startSubmission()
+
+        // visionOS 26+: queryDrawable() is deprecated and aborts on visionOS 27 ("BUG IN CLIENT").
+        // Render the full scene into every drawable (extra ones appear e.g. during screen capture).
+        let drawables = frame.queryDrawables()
+        // visionOS 27 can hand out zero drawables for a frame. Calling endSubmission() on a frame with
+        // no drawable presented aborts ("BUG IN CLIENT"), so skip the frame without ending submission
+        // (same as Apple's sample). Every path below that presents a drawable ends the submission.
+        guard let drawable = drawables.first else {
+            emptyDrawableFrames += 1
+            if emptyDrawableFrames == 1 || emptyDrawableFrames % 90 == 0 {
+                NSLog("[cp] queryDrawables returned 0 drawables (count=%d); skipping frame", emptyDrawableFrames)
+            }
+            return
+        }
+        let extraDrawables = drawables.dropFirst()
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+            // Must still present + end the submission for drawables we already queried.
+            if let cb = commandQueue.makeCommandBufferWithUnretainedReferences() {
+                for d in drawables { encodeClearOnly(drawable: d, commandBuffer: cb); d.encodePresent(commandBuffer: cb) }
+                cb.commit()
+            }
+            frame.endSubmission()
+            return
+        }
+
+        let presentationTime = LayerRenderer.Clock.Instant.epoch
+            .duration(to: drawable.frameTiming.presentationTime).timeInterval
+        let queriedAnchor: DeviceAnchor? = (worldTracking.state == .running)
+            ? worldTracking.queryDeviceAnchor(atTimestamp: presentationTime)
+            : nil
+        // visionOS 27 aborts in endSubmission ("BUG IN CLIENT") on some frames; a frame without a
+        // device anchor is the prime suspect, so fall back to the last valid anchor and log it.
+        let deviceAnchor: DeviceAnchor? = queriedAnchor ?? lastDeviceAnchor
+        if queriedAnchor == nil {
+            nilAnchorFrames += 1
+            if nilAnchorFrames == 1 || nilAnchorFrames % 90 == 0 {
+                NSLog("[cp] deviceAnchor nil (tracking=%@, frames=%d, reused=%d)",
+                      String(describing: worldTracking.state), nilAnchorFrames, lastDeviceAnchor != nil ? 1 : 0)
+            }
+        } else {
+            if nilAnchorFrames > 0 {
+                NSLog("[cp] deviceAnchor restored after %d nil frames", nilAnchorFrames)
+                nilAnchorFrames = 0
+            }
+            lastDeviceAnchor = queriedAnchor
+        }
+        drawable.deviceAnchor = deviceAnchor
+        for extra in extraDrawables { extra.deviceAnchor = deviceAnchor }
+
+        let originFromDevice = deviceAnchor?.originFromAnchorTransform ?? defaultHeadPose()
+        if hostFromWindow == nil {
+            // The window acts like a real window: the eye's offset from its centre shifts the view into
+            // the game (20 cm ~ 290 game units). Placing it from the default 1.40 m pose (no device
+            // anchor yet on the first frames) put it above a seated user's eyes, so the view through it
+            // sat at ground level. Wait (up to 2 s) for a real head pose before placing it.
+            if firstPlacementAttemptTime == nil { firstPlacementAttemptTime = MachClock.nowSeconds() }
+            let waited = MachClock.nowSeconds() - (firstPlacementAttemptTime ?? 0)
+            if deviceAnchor == nil && waited < 2.0 {
+                for d in drawables {
+                    encodeClearOnly(drawable: d, commandBuffer: commandBuffer)
+                    d.encodePresent(commandBuffer: commandBuffer)
+                }
+                commandBuffer.commit()
+                frame.endSubmission()
+                return
+            }
+            if deviceAnchor == nil {
+                NSLog("[cp] No device anchor after %.1f s; placing window from the default head pose", waited)
+            }
+            let placed = placeWindowInFrontOf(head: originFromDevice)
+            hostFromWindow = placed
+            initialWindowTransform = placed
+            let c = placed.columns.3
+            NSLog("[cp] Placed portal window at (%.2f, %.2f, %.2f), size %.2fx%.2f m (head y=%.2f, anchor=%d)",
+                  c.x, c.y, c.z, windowWidth, windowHeight, originFromDevice.columns.3.y, deviceAnchor != nil ? 1 : 0)
+        }
+        let hands = handTracker.snapshot(at: presentationTime)
+        updateHandGestures(headPose: originFromDevice, hands: hands)
+        let windowTransform = hostFromWindow!
+        updateHeadTraversal(headPose: originFromDevice, windowTransform: windowTransform)
+
+        let now = MachClock.nowSeconds()
+        let rawLead = max(0.0, presentationTime - now)
+        lastPresentationLeadMs = rawLead * 1000.0
+        if !hasSmoothedLead {
+            smoothedLeadSeconds = rawLead
+            hasSmoothedLead = true
+        } else {
+            smoothedLeadSeconds = smoothedLeadSeconds * 0.9 + rawLead * 0.1
+        }
+
+        // Fix #7: Measure median display frame interval & dynamically tune N = round(refreshRate / 30)
+        if let prevPT = prevPresentationTime {
+            let dt = presentationTime - prevPT
+            if dt > 0.004 && dt < 0.050 {
+                recentFrameIntervals.append(dt)
+                if recentFrameIntervals.count > 31 {
+                    recentFrameIntervals.removeFirst()
+                }
+                if recentFrameIntervals.count >= 15 {
+                    let sorted = recentFrameIntervals.sorted()
+                    measuredMedianFrameDt = sorted[sorted.count / 2]
+                    let measuredHz = 1.0 / measuredMedianFrameDt
+                    let desiredN = max(1, min(6, Int((measuredHz / 30.0).rounded())))
+                    if desiredN != gameLoop.subframesPerTick {
+                        gameLoop.setSubframesPerTick(desiredN)
+                    }
+                }
+            }
+        }
+        prevPresentationTime = presentationTime
+
+        let currentN = gameLoop.subframesPerTick
+        let adaptiveDelay = smoothedLeadSeconds + (1.0 / (30.0 * Double(currentN))) + 0.002
+        lastComputedDelayMs = adaptiveDelay * 1000.0
+        let sampleTime = PortalRuntimeFlags.useWallClockForSnapshot
+            ? (now - wallClockDelaySeconds)
+            : (presentationTime - adaptiveDelay)
+        let snapshot = gameLoop.ringBuffer.select(for: sampleTime)
+
+        if let snap = snapshot {
+            if snap.sequence == lastGameSequence {
+                windowRepeatedGameFrames += 1
+            } else {
+                if lastGameSequence > 0 && snap.sequence > lastGameSequence + 1 {
+                    windowSkippedGameFrames += (snap.sequence - lastGameSequence - 1)
+                }
+                windowNewGameFrames += 1
+                lastGameSequence = snap.sequence
+            }
+        }
+        windowDisplayFrames += 1
+        totalDisplayFrames += 1
+
+        let slot = snapshotRenderer.beginFrame(commandBuffer: commandBuffer)
+        var droppedThisFrame = 0
+        // Tabletop mode only makes sense inside a level (stage 3). On the intro/title/file-select screens
+        // there is no level to shrink (the title head would be scaled up to pedestal size), so render
+        // the window view until a level is running; the user's tabletop selection is kept.
+        let inLevel = (snapshot?.stage ?? 0) == 3
+        let activeMode: PortalDisplayMode = (displayMode == .diorama && inLevel) ? .diorama : .portal
+        if displayMode == .diorama && !inLevel && !loggedDioramaDeferred {
+            loggedDioramaDeferred = true
+            NSLog("[diorama] Tabletop selected outside a level (stage=%d); showing window view until stage 3",
+                  snapshot?.stage ?? -1)
+        } else if inLevel {
+            loggedDioramaDeferred = false
+        }
+
+        if let snap = snapshot {
+            if activeMode == .diorama {
+                if !dioramaController.isPlaced {
+                    if let tablePt = roomMeshManager.findTabletopPlacement(headPose: originFromDevice) {
+                        let headPos = SIMD3<Float>(originFromDevice.columns.3.x, originFromDevice.columns.3.y, originFromDevice.columns.3.z)
+                        dioramaController.place(at: tablePt, facingHead: headPos)
+                        NSLog("[diorama] Placed pedestal on detected table at (%.2f, %.2f, %.2f)", tablePt.x, tablePt.y, tablePt.z)
+                    } else {
+                        dioramaController.placeFallback(fromHead: originFromDevice)
+                        let p = dioramaController.pedestalPosition
+                        NSLog("[diorama] Placed pedestal at fallback (%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+                    }
+                }
+                dioramaController.initializeFocusIfNeeded(from: snap)
+                dioramaController.updateVerticalFollow(marioY: snap.marioPosition.y, now: now)
+                let leftCarry = CarryHandState(isTracked: hands.left.isTracked, isPinching: hands.left.isPinching, pinchPosition: hands.left.pinchPosition)
+                let rightCarry = CarryHandState(isTracked: hands.right.isTracked, isPinching: hands.right.isPinching, pinchPosition: hands.right.pinchPosition)
+                dioramaController.updateGestures(left: leftCarry, right: rightCarry)
+
+                // Billboards face user's head in diorama mode
+                let gameCam = SM64WorldMath.matrixFromBridge(snap.camera)
+                let headPos4 = originFromDevice.columns.3
+                let headInGameWorld4 = dioramaController.hostFromGameWorld.inverse * headPos4
+                let headInGameView4 = gameCam * headInGameWorld4
+                let eyeInGameView = SIMD3<Float>(headInGameView4.x, headInGameView4.y, headInGameView4.z)
+                let upInGameView = SIMD3<Float>(gameCam.columns.1.x, gameCam.columns.1.y, gameCam.columns.1.z)
+                gameLoop.updateBillboards(enabled: true, eyeInGameView: eyeInGameView, upInGameView: upInGameView)
+
+                if !PortalRuntimeFlags.disableOptions, let opts = gameLoop.optionsManager {
+                    snapshotRenderer.textureQuality = opts.textureQuality
+                    let wantDrawFar = opts.dioramaDrawFar
+                    if wantDrawFar != appliedDrawFar {
+                        appliedDrawFar = wantDrawFar
+                        gameLoop.enqueue { bridge in bridge.setDrawFar(enabled: wantDrawFar) }
+                    }
+                }
+                snapshotRenderer.syncTextures(snapshot: snap, textureStore: gameLoop.textureStore, commandBuffer: commandBuffer)
+
+                for (i, d) in drawables.enumerated() {
+                    let dropped = encodeDioramaDrawable(
+                        drawable: d,
+                        commandBuffer: commandBuffer,
+                        originFromDevice: originFromDevice,
+                        snapshot: snap,
+                        slot: slot
+                    )
+                    if i == 0 { droppedThisFrame = dropped }
+                }
+            } else {
+                let gameCam = SM64WorldMath.matrixFromBridge(snap.camera)
+                let gameProj = firstPerspectiveProjection(in: snap)
+                // Keep Mario just behind the window plane (visible and within reach): the reference
+                // distance follows the camera->Mario depth, smoothed (~0.5 s) so camera zooms rescale
+                // the world gently. Frozen while Mario is held/out so the room scale stays consistent.
+                if snap.stage == 3 && snap.marioStatus == 2 && snap.carryMode == 0 && carryController.grabbingLeft == nil,
+                   let target = SM64WorldMath.marioFocusReferenceDistance(
+                       gameCamera: gameCam,
+                       marioCenter: snap.marioPosition + SIMD3<Float>(0, 80, 0),
+                       firstPerspectiveProj: gameProj,
+                       windowWidth: windowWidth) {
+                    if referenceDistance == nil {
+                        referenceDistance = target
+                    } else {
+                        let dtFrame = max(0.0, min(0.1, now - lastReferenceUpdate))
+                        let alpha = Float(1.0 - exp(-dtFrame / 0.5))
+                        referenceDistance! += (target - referenceDistance!) * alpha
+                    }
+                }
+                lastReferenceUpdate = now
+                let mapping = SM64WorldMath.computePortalMapping(
+                    hostFromWindow: windowTransform,
+                    gameCamera: gameCam,
+                    firstPerspectiveProj: gameProj,
+                    windowWidth: windowWidth,
+                    referenceDistance: referenceDistance ?? SM64WorldMath.defaultReferenceDistance
+                )
+
+                updateRoomAndHands(
+                    headPose: originFromDevice,
+                    windowTransform: windowTransform,
+                    mapping: mapping,
+                    snapshot: snap,
+                    hands: hands,
+                    now: now
+                )
+                updateMenuHandCursor(
+                    headPose: originFromDevice,
+                    virtualEyeDistance: mapping.virtualEyeDistance,
+                    windowTransform: windowTransform,
+                    snapshot: snap,
+                    hands: hands
+                )
+
+                let headPos4 = originFromDevice.columns.3
+                let headInWindow4 = windowTransform.inverse * headPos4
+                let eyeInGameView = SIMD3<Float>(
+                    headInWindow4.x / mapping.metersPerGameUnit,
+                    headInWindow4.y / mapping.metersPerGameUnit,
+                    (headInWindow4.z - mapping.virtualEyeDistance) / mapping.metersPerGameUnit
+                )
+                let upInGameView = SIMD3<Float>(gameCam.columns.1.x, gameCam.columns.1.y, gameCam.columns.1.z)
+                gameLoop.updateBillboards(enabled: true, eyeInGameView: eyeInGameView, upInGameView: upInGameView)
+
+                if !PortalRuntimeFlags.disableOptions, let opts = gameLoop.optionsManager {
+                    snapshotRenderer.textureQuality = opts.textureQuality
+                }
+                snapshotRenderer.syncTextures(snapshot: snap, textureStore: gameLoop.textureStore, commandBuffer: commandBuffer)
+
+                for (i, d) in drawables.enumerated() {
+                    let dropped = encodeDrawable(
+                        drawable: d,
+                        commandBuffer: commandBuffer,
+                        originFromDevice: originFromDevice,
+                        windowTransform: windowTransform,
+                        mapping: mapping,
+                        snapshot: snap,
+                        slot: slot
+                    )
+                    if i == 0 { droppedThisFrame = dropped }
+                }
+            }
+        } else {
+            for d in drawables { encodeClearOnly(drawable: d, commandBuffer: commandBuffer) }
+        }
+
+        windowDroppedBatches += UInt64(droppedThisFrame)
+
+        // Every drawable from queryDrawables() must be rendered and presented (visionOS 26+ capture drawables).
+        for d in drawables { d.encodePresent(commandBuffer: commandBuffer) }
+        if extraDrawables.count != lastExtraDrawableCount {
+            lastExtraDrawableCount = extraDrawables.count
+            NSLog("[cp] queryDrawables count=%d", drawables.count)
+        }
+        commandBuffer.commit()
+        frame.endSubmission()
+
+        if now - statsStart >= 1.0 {
+            let elapsed = now - statsStart
+            let fps = Double(windowDisplayFrames) / elapsed
+            let audioBuf = gameLoop.audio?.bufferedFrames ?? 0
+            let underruns = gameLoop.audio?.underrunCount ?? 0
+            NSLog(
+                "[cp-stats] display_fps=%.1f frame_dt_ms=%.2f N=%d total_frames=%llu new_game_frames=%llu repeated_game_frames=%llu skipped_game_frames=%llu lead_ms=%.1f delay_ms=%.1f dropped_batches=%llu stage=%d err=%d carry=%d room_tris=%d audio_buf=%d audio_underruns=%llu head_inside=%d enters=%d exits=%d win_w=%.2f",
+                fps,
+                measuredMedianFrameDt * 1000.0,
+                gameLoop.subframesPerTick,
+                totalDisplayFrames,
+                windowNewGameFrames,
+                windowRepeatedGameFrames,
+                windowSkippedGameFrames,
+                lastPresentationLeadMs,
+                lastComputedDelayMs,
+                windowDroppedBatches,
+                snapshot?.stage ?? -1,
+                snapshot?.bridgeError ?? 0,
+                snapshot?.carryMode ?? 0,
+                snapshot?.roomSurfaceCount ?? 0,
+                audioBuf,
+                underruns,
+                isHeadInsideWindow ? 1 : 0,
+                headEnterCount,
+                headExitCount,
+                windowWidth
+            )
+            statsStart = now
+            windowDisplayFrames = 0
+            windowNewGameFrames = 0
+            windowRepeatedGameFrames = 0
+            windowSkippedGameFrames = 0
+            windowDroppedBatches = 0
+        }
+    }
+
+    private func encodeClearOnly(drawable: LayerRenderer.Drawable, commandBuffer: MTLCommandBuffer) {
+        guard let colorTex = drawable.colorTextures.first,
+              let depthTex = drawable.depthTextures.first else { return }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .store
+        pass.depthAttachment.clearDepth = 0.0
+        if layerRenderer.configuration.layout == .layered && drawable.views.count > 1 {
+            pass.renderTargetArrayLength = drawable.views.count
+        }
+        if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+            enc.endEncoding()
+        }
+    }
+
+    private func encodeDrawable(
+        drawable: LayerRenderer.Drawable,
+        commandBuffer: MTLCommandBuffer,
+        originFromDevice: simd_float4x4,
+        windowTransform: simd_float4x4,
+        mapping: SM64WorldMath.PortalMapping,
+        snapshot: FrameSnapshot,
+        slot: Int
+    ) -> Int {
+        let views = drawable.views
+        guard !views.isEmpty,
+              let colorTex = drawable.colorTextures.first,
+              let depthTex = drawable.depthTextures.first else {
+            return 0
+        }
+
+        let directDS = (depthTex.pixelFormat == .depth32Float_stencil8)
+        let activeDS: MTLTexture? = directDS ? depthTex : ensurePrivateDepthStencilTexture(matching: depthTex)
+        let activeDepthTex = activeDS ?? depthTex
+        let dsFormat = activeDepthTex.pixelFormat
+        let stencilFormat: MTLPixelFormat = (activeDS != nil) ? dsFormat : .invalid
+
+        let useLayeredAmplified = layerRenderer.configuration.layout == .layered
+            && views.count == 2
+            && PortalLayerConfiguration.canAmplify
+
+        if useLayeredAmplified {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = colorTex
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+            pass.depthAttachment.texture = activeDepthTex
+            pass.depthAttachment.loadAction = .clear
+            pass.depthAttachment.storeAction = .store
+            pass.depthAttachment.clearDepth = 0.0
+
+            if let activeDS {
+                pass.stencilAttachment.texture = activeDS
+                pass.stencilAttachment.loadAction = .clear
+                pass.stencilAttachment.storeAction = .dontCare
+                pass.stencilAttachment.clearStencil = 0
+            }
+            pass.rasterizationRateMap = drawable.rasterizationRateMaps.first
+            pass.renderTargetArrayLength = views.count
+
+            guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return 0 }
+
+            let viewports = views.map { $0.textureMap.viewport }
+            enc.setViewports(viewports)
+            var viewMappings = (0..<views.count).map { idx in
+                MTLVertexAmplificationViewMapping(
+                    viewportArrayIndexOffset: UInt32(idx),
+                    renderTargetArrayIndexOffset: UInt32(views[idx].textureMap.sliceIndex)
+                )
+            }
+            enc.setVertexAmplificationCount(views.count, viewMappings: &viewMappings)
+
+            let eye0View = (originFromDevice * views[0].transform).inverse
+            let eye1View = (originFromDevice * views[1].transform).inverse
+            let eye0Proj = drawable.computeProjection(viewIndex: 0)
+            let eye1Proj = drawable.computeProjection(viewIndex: 1)
+
+            var skyView0 = eye0View * mapping.hostFromGameWorld
+            skyView0.columns.3 = SIMD4<Float>(0, 0, 0, 1)
+            var skyView1 = eye1View * mapping.hostFromGameWorld
+            skyView1.columns.3 = SIMD4<Float>(0, 0, 0, 1)
+
+            let renderMarioInRoom = (snapshot.carryMode >= 2 && roomSpace.isInitialized)
+            let roomFromUnits = roomSpace.hostFromRoomUnits
+            var params = WorldSpaceRenderer.ViewParams(
+                worldToClip0: eye0Proj * eye0View * mapping.hostFromGameWorld,
+                worldToClip1: eye1Proj * eye1View * mapping.hostFromGameWorld,
+                windowToClip0: eye0Proj * eye0View * windowTransform,
+                windowToClip1: eye1Proj * eye1View * windowTransform,
+                windowFromGameWorld: mapping.windowFromGameWorld,
+                clipFrontOfWindow: !isHeadInsideWindow,
+                reverseZ: true,
+                useStencil: activeDS != nil,
+                invertStencil: isHeadInsideWindow,
+                colorFormat: colorTex.pixelFormat,
+                depthFormat: dsFormat,
+                stencilFormat: stencilFormat,
+                ampCount: 2,
+                windowWidth: windowWidth,
+                windowHeight: windowHeight,
+                roomToClip0: renderMarioInRoom ? (eye0Proj * eye0View * roomFromUnits) : nil,
+                roomToClip1: renderMarioInRoom ? (eye1Proj * eye1View * roomFromUnits) : nil,
+                renderMarioInRoom: renderMarioInRoom
+            )
+            // Clip at the game camera's near plane (100 units in front of it), not at the window plane:
+            // the ground between them pokes out of the window instead of leaving a hole at its lower edge.
+            params.frontClipZ = max(0, mapping.virtualEyeDistance - 100 * mapping.metersPerGameUnit)
+
+            if activeDS != nil {
+                worldRenderer.encodePortalStencilMask(encoder: enc, params: params)
+            }
+            let res = worldRenderer.encodeWorldAndHUD(
+                encoder: enc,
+                snapshot: snapshot,
+                skyTilePaths: gameLoop.skyTilePaths,
+                textureStore: gameLoop.textureStore,
+                slot: slot,
+                params: params,
+                skyViewProj0: eye0Proj * skyView0,
+                skyViewProj1: eye1Proj * skyView1,
+                drawHUD: true
+            )
+            worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: 0.03, highlighted: isBorderHighlighted)
+            enc.endEncoding()
+
+            // A2 fallback: copy scene depth from private depth32Float_stencil8 into drawable.depthTextures[0]
+            if !directDS, let srcDS = activeDS {
+                encodeDepthCopyPass(
+                    commandBuffer: commandBuffer,
+                    srcDepthStencil: srcDS,
+                    dstColor: colorTex,
+                    dstDepth: depthTex,
+                    views: views,
+                    rasterizationRateMap: drawable.rasterizationRateMaps.first,
+                    isLayered: true
+                )
+            }
+            return res.droppedBatches
+        } else {
+            var totalDropped = 0
+            for (idx, view) in views.enumerated() {
+                let texIdx = view.textureMap.textureIndex
+                let sliceIdx = view.textureMap.sliceIndex
+                let cTex = drawable.colorTextures[texIdx]
+                let dTex = drawable.depthTextures[texIdx]
+                let viewDirectDS = (dTex.pixelFormat == .depth32Float_stencil8)
+                let viewDS: MTLTexture? = viewDirectDS ? dTex : ensurePrivateDepthStencilTexture(matching: dTex)
+
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = cTex
+                pass.colorAttachments[0].slice = sliceIdx
+                pass.colorAttachments[0].loadAction = .clear
+                pass.colorAttachments[0].storeAction = .store
+                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+                pass.depthAttachment.texture = viewDS ?? dTex
+                pass.depthAttachment.slice = sliceIdx
+                pass.depthAttachment.loadAction = .clear
+                pass.depthAttachment.storeAction = .store
+                pass.depthAttachment.clearDepth = 0.0
+
+                if let viewDS {
+                    pass.stencilAttachment.texture = viewDS
+                    pass.stencilAttachment.slice = sliceIdx
+                    pass.stencilAttachment.loadAction = .clear
+                    pass.stencilAttachment.storeAction = .dontCare
+                    pass.stencilAttachment.clearStencil = 0
+                }
+
+                guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { continue }
+                enc.setViewport(view.textureMap.viewport)
+
+                let eyeView = (originFromDevice * view.transform).inverse
+                let eyeProj = drawable.computeProjection(viewIndex: idx)
+                var skyView = eyeView * mapping.hostFromGameWorld
+                skyView.columns.3 = SIMD4<Float>(0, 0, 0, 1)
+
+                let renderMarioInRoom = (snapshot.carryMode >= 2 && roomSpace.isInitialized)
+                let roomFromUnits = roomSpace.hostFromRoomUnits
+                var params = WorldSpaceRenderer.ViewParams(
+                    worldToClip0: eyeProj * eyeView * mapping.hostFromGameWorld,
+                    windowToClip0: eyeProj * eyeView * windowTransform,
+                    windowFromGameWorld: mapping.windowFromGameWorld,
+                    clipFrontOfWindow: !isHeadInsideWindow,
+                    reverseZ: true,
+                    useStencil: viewDS != nil,
+                    invertStencil: isHeadInsideWindow,
+                    colorFormat: cTex.pixelFormat,
+                    depthFormat: (viewDS ?? dTex).pixelFormat,
+                    stencilFormat: viewDS != nil ? (viewDS!).pixelFormat : .invalid,
+                    ampCount: 1,
+                    windowWidth: windowWidth,
+                    windowHeight: windowHeight,
+                    roomToClip0: renderMarioInRoom ? (eyeProj * eyeView * roomFromUnits) : nil,
+                    renderMarioInRoom: renderMarioInRoom
+                )
+                // Clip at the game camera's near plane (100 units in front of it), not at the window plane:
+                // the ground between them pokes out of the window instead of leaving a hole at its lower edge.
+                params.frontClipZ = max(0, mapping.virtualEyeDistance - 100 * mapping.metersPerGameUnit)
+
+                if viewDS != nil {
+                    worldRenderer.encodePortalStencilMask(encoder: enc, params: params)
+                }
+                let res = worldRenderer.encodeWorldAndHUD(
+                    encoder: enc,
+                    snapshot: snapshot,
+                    skyTilePaths: gameLoop.skyTilePaths,
+                    textureStore: gameLoop.textureStore,
+                    slot: slot,
+                    params: params,
+                    skyViewProj0: eyeProj * skyView,
+                    drawHUD: true
+                )
+                worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: 0.03, highlighted: isBorderHighlighted)
+                enc.endEncoding()
+
+                if !viewDirectDS, let srcDS = viewDS {
+                    encodeDepthCopyPass(
+                        commandBuffer: commandBuffer,
+                        srcDepthStencil: srcDS,
+                        dstColor: cTex,
+                        dstDepth: dTex,
+                        views: [view],
+                        rasterizationRateMap: nil,
+                        isLayered: false,
+                        sliceIndex: sliceIdx
+                    )
+                }
+                totalDropped += res.droppedBatches
+            }
+            return totalDropped
+        }
+    }
+
+    /// Stage 4 Part A: Renders the tabletop diorama (0.6 m pedestal + cylinder-clipped level + floating HUD panel).
+    private func encodeDioramaDrawable(
+        drawable: LayerRenderer.Drawable,
+        commandBuffer: MTLCommandBuffer,
+        originFromDevice: simd_float4x4,
+        snapshot: FrameSnapshot,
+        slot: Int
+    ) -> Int {
+        let views = drawable.views
+        guard !views.isEmpty,
+              let colorTex = drawable.colorTextures.first,
+              let depthTex = drawable.depthTextures.first else {
+            return 0
+        }
+
+        let headPos = SIMD3<Float>(originFromDevice.columns.3.x, originFromDevice.columns.3.y, originFromDevice.columns.3.z)
+        let hostFromPedestal = dioramaController.hostFromPedestal
+        let hostFromGameWorld = dioramaController.hostFromGameWorld
+        let pedestalFromGameWorld = dioramaController.pedestalFromGameWorld
+        let hudPanel = dioramaController.hudPanelTransform(facingHead: headPos)
+
+        let directDS = (depthTex.pixelFormat == .depth32Float_stencil8)
+        let activeDS: MTLTexture? = directDS ? depthTex : ensurePrivateDepthStencilTexture(matching: depthTex)
+        let activeDepthTex = activeDS ?? depthTex
+        let dsFormat = activeDepthTex.pixelFormat
+        let stencilFormat: MTLPixelFormat = (activeDS != nil) ? dsFormat : .invalid
+
+        let useLayeredAmplified = layerRenderer.configuration.layout == .layered
+            && views.count == 2
+            && PortalLayerConfiguration.canAmplify
+
+        if useLayeredAmplified {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = colorTex
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            pass.depthAttachment.texture = activeDepthTex
+            pass.depthAttachment.loadAction = .clear
+            pass.depthAttachment.storeAction = .store
+            pass.depthAttachment.clearDepth = 0.0
+            if let activeDS {
+                pass.stencilAttachment.texture = activeDS
+                pass.stencilAttachment.loadAction = .clear
+                pass.stencilAttachment.storeAction = .dontCare
+                pass.stencilAttachment.clearStencil = 0
+            }
+            pass.rasterizationRateMap = drawable.rasterizationRateMaps.first
+            pass.renderTargetArrayLength = views.count
+
+            guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return 0 }
+            enc.setViewports(views.map { $0.textureMap.viewport })
+            var viewMappings = (0..<views.count).map { idx in
+                MTLVertexAmplificationViewMapping(
+                    viewportArrayIndexOffset: UInt32(idx),
+                    renderTargetArrayIndexOffset: UInt32(views[idx].textureMap.sliceIndex)
+                )
+            }
+            enc.setVertexAmplificationCount(views.count, viewMappings: &viewMappings)
+
+            let eye0View = (originFromDevice * views[0].transform).inverse
+            let eye1View = (originFromDevice * views[1].transform).inverse
+            let eye0Proj = drawable.computeProjection(viewIndex: 0)
+            let eye1Proj = drawable.computeProjection(viewIndex: 1)
+
+            let params = WorldSpaceRenderer.ViewParams(
+                worldToClip0: eye0Proj * eye0View * hostFromGameWorld,
+                worldToClip1: eye1Proj * eye1View * hostFromGameWorld,
+                windowToClip0: eye0Proj * eye0View * hudPanel,
+                windowToClip1: eye1Proj * eye1View * hudPanel,
+                windowFromGameWorld: pedestalFromGameWorld,
+                clipFrontOfWindow: false,
+                reverseZ: true,
+                useStencil: false,
+                invertStencil: false,
+                colorFormat: colorTex.pixelFormat,
+                depthFormat: dsFormat,
+                stencilFormat: stencilFormat,
+                ampCount: 2,
+                windowWidth: 0.36,
+                windowHeight: 0.2025,
+                clipCylinder: true,
+                cylinderRadius: DioramaController.pedestalRadiusMeters,
+                cylinderHeight: dioramaController.cylinderHeightMeters
+            )
+
+            worldRenderer.encodeDebugTriangles(
+                encoder: enc,
+                vertices: pedestalTriangles,
+                color: SIMD4<Float>(0.22, 0.24, 0.28, 1.0),
+                transformToClip0: eye0Proj * eye0View * hostFromPedestal,
+                transformToClip1: eye1Proj * eye1View * hostFromPedestal,
+                params: params
+            )
+            let res = worldRenderer.encodeWorldAndHUD(
+                encoder: enc,
+                snapshot: snapshot,
+                skyTilePaths: gameLoop.skyTilePaths,
+                textureStore: gameLoop.textureStore,
+                slot: slot,
+                params: params,
+                skyViewProj0: nil,
+                drawHUD: true
+            )
+            enc.endEncoding()
+
+            if !directDS, let srcDS = activeDS {
+                encodeDepthCopyPass(
+                    commandBuffer: commandBuffer,
+                    srcDepthStencil: srcDS,
+                    dstColor: colorTex,
+                    dstDepth: depthTex,
+                    views: views,
+                    rasterizationRateMap: drawable.rasterizationRateMaps.first,
+                    isLayered: true
+                )
+            }
+            return res.droppedBatches
+        } else {
+            var totalDropped = 0
+            for (idx, view) in views.enumerated() {
+                let texIdx = view.textureMap.textureIndex
+                let sliceIdx = view.textureMap.sliceIndex
+                let cTex = drawable.colorTextures[texIdx]
+                let dTex = drawable.depthTextures[texIdx]
+                let viewDirectDS = (dTex.pixelFormat == .depth32Float_stencil8)
+                let viewDS: MTLTexture? = viewDirectDS ? dTex : ensurePrivateDepthStencilTexture(matching: dTex)
+
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = cTex
+                pass.colorAttachments[0].slice = sliceIdx
+                pass.colorAttachments[0].loadAction = .clear
+                pass.colorAttachments[0].storeAction = .store
+                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                pass.depthAttachment.texture = viewDS ?? dTex
+                pass.depthAttachment.slice = sliceIdx
+                pass.depthAttachment.loadAction = .clear
+                pass.depthAttachment.storeAction = .store
+                pass.depthAttachment.clearDepth = 0.0
+                if let viewDS {
+                    pass.stencilAttachment.texture = viewDS
+                    pass.stencilAttachment.slice = sliceIdx
+                    pass.stencilAttachment.loadAction = .clear
+                    pass.stencilAttachment.storeAction = .dontCare
+                    pass.stencilAttachment.clearStencil = 0
+                }
+
+                guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { continue }
+                enc.setViewport(view.textureMap.viewport)
+
+                let eyeView = (originFromDevice * view.transform).inverse
+                let eyeProj = drawable.computeProjection(viewIndex: idx)
+
+                let params = WorldSpaceRenderer.ViewParams(
+                    worldToClip0: eyeProj * eyeView * hostFromGameWorld,
+                    windowToClip0: eyeProj * eyeView * hudPanel,
+                    windowFromGameWorld: pedestalFromGameWorld,
+                    clipFrontOfWindow: false,
+                    reverseZ: true,
+                    useStencil: false,
+                    invertStencil: false,
+                    colorFormat: cTex.pixelFormat,
+                    depthFormat: (viewDS ?? dTex).pixelFormat,
+                    stencilFormat: viewDS != nil ? viewDS!.pixelFormat : .invalid,
+                    ampCount: 1,
+                    windowWidth: 0.36,
+                    windowHeight: 0.2025,
+                    clipCylinder: true,
+                    cylinderRadius: DioramaController.pedestalRadiusMeters,
+                    cylinderHeight: dioramaController.cylinderHeightMeters
+                )
+
+                worldRenderer.encodeDebugTriangles(
+                    encoder: enc,
+                    vertices: pedestalTriangles,
+                    color: SIMD4<Float>(0.22, 0.24, 0.28, 1.0),
+                    transformToClip0: eyeProj * eyeView * hostFromPedestal,
+                    params: params
+                )
+                let res = worldRenderer.encodeWorldAndHUD(
+                    encoder: enc,
+                    snapshot: snapshot,
+                    skyTilePaths: gameLoop.skyTilePaths,
+                    textureStore: gameLoop.textureStore,
+                    slot: slot,
+                    params: params,
+                    skyViewProj0: nil,
+                    drawHUD: true
+                )
+                enc.endEncoding()
+
+                if !viewDirectDS, let srcDS = viewDS {
+                    encodeDepthCopyPass(
+                        commandBuffer: commandBuffer,
+                        srcDepthStencil: srcDS,
+                        dstColor: cTex,
+                        dstDepth: dTex,
+                        views: [view],
+                        rasterizationRateMap: nil,
+                        isLayered: false,
+                        sliceIndex: sliceIdx
+                    )
+                }
+                totalDropped += res.droppedBatches
+            }
+            return totalDropped
+        }
+    }
+}

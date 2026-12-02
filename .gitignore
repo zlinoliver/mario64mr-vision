@@ -1,0 +1,25 @@
+# Build & ROM-derived artifacts (never commit)
+build/
+rom/
+third_party/
+*.z64
+*.v64
+*.n64
+baserom.*
+base.zip
+*.a
+*.dylib
+*.so
+*.o
+
+# Generated Xcode project & local signing/data config
+*.xcodeproj/
+Config/Local.xcconfig
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
