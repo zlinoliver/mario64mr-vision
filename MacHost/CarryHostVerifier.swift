@@ -618,6 +618,14 @@ enum CarryHostVerifier {
                       String(format: "%@: moved %.2f m, alignment with view %.2f (carryMode=%d)", label, len, align, snap.carryMode))
             }
 
+            // Trajectory 13: the pause menu is reported, so the host stops remapping the stick for it.
+            print("\nTrajectory 13: menu_active is false while playing and true in the pause menu")
+            check(!bridge.menuActive, "playing: menu_active=false")
+            for i in 0..<20 { runOneLogicTick(buttons: i < 2 ? N64Button.start.rawValue : 0) }
+            check(bridge.menuActive, "after Start: menu_active=true (pause menu)")
+            for i in 0..<20 { runOneLogicTick(buttons: i < 2 ? N64Button.start.rawValue : 0) }
+            check(!bridge.menuActive, "after Start again: menu_active=false")
+
             let finalStats = gameLoop.commandStats
             print("\n[carry-host] Command Execution Counts (across \(displayFrameIdx) display frames / \(tickCount) logic ticks):")
             print("  carry(0)=\(finalStats.carry0)  carry(1)=\(finalStats.carry1)  carry(2)=\(finalStats.carry2)  carry(3)=\(finalStats.carry3)  carry3_fallback=\(finalStats.carry3RejectedFallback)")

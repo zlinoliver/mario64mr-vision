@@ -106,9 +106,22 @@ public enum SM64WorldMath {
         windowWidth: Float,
         behindPlaneMeters: Float = 0.12
     ) -> Float? {
+        guard let depth = marioFocusDepth(gameCamera: gameCamera, marioCenter: marioCenter) else { return nil }
+        return referenceDistance(forFocusDepth: depth, firstPerspectiveProj: firstPerspectiveProj,
+                                 windowWidth: windowWidth, behindPlaneMeters: behindPlaneMeters)
+    }
+
+    /// Camera-space depth (game units) of Mario's centre, or nil when he is not in front of the camera.
+    public static func marioFocusDepth(gameCamera: simd_float4x4, marioCenter: SIMD3<Float>) -> Float? {
         let v = gameCamera * SIMD4<Float>(marioCenter.x, marioCenter.y, marioCenter.z, 1)
         let depth = -v.z
-        guard depth > 50 else { return nil }
+        return depth > 50 ? depth : nil
+    }
+
+    /// Reference distance for a given focus depth and the CURRENT window width / FOV. Smooth the depth, not
+    /// this result: it depends on the window width, and smoothing it made the world pump while resizing.
+    public static func referenceDistance(forFocusDepth depth: Float, firstPerspectiveProj: simd_float4x4,
+                                         windowWidth: Float, behindPlaneMeters: Float = 0.12) -> Float {
         let hfov = horizontalFOV(from: firstPerspectiveProj)
         let d = (windowWidth * 0.5) / max(0.1, tanf(hfov * 0.5))
         let ref = depth * d / (d + behindPlaneMeters)

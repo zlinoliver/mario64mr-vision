@@ -166,9 +166,22 @@ public final class CarryController: @unchecked Sendable {
     /// Line-of-sight grab: Mario usually stands ~1 m behind the window plane, out of arm's reach.
     /// A pinch whose eye->pinch ray passes within this angular tolerance (tan) of Mario grabs him;
     /// he is then pulled to the hand (and out into the room if the hand is in front of the window).
-    public static let lineOfSightGrabTan: Float = 0.09   // ~5 degrees (0.06 needed many attempts on device)
-    public static let directGrabRadiusMeters: Float = 0.08
+    public static let lineOfSightGrabTan: Float = 0.20   // ~11 degrees; device logs showed many misses at 0.14-0.18
+    public static let directGrabRadiusMeters: Float = 0.12
     public static let lineOfSightMinReachMeters: Float = 0.2
+
+    /// tan(angle) between the eye->pinch and eye->Mario directions, or nil when line-of-sight grabbing does
+    /// not apply (pinch too close to the eye, or not between the eye and Mario). For diagnostics.
+    public static func lineOfSightTan(head: SIMD3<Float>?, pinch: SIMD3<Float>, mario: SIMD3<Float>) -> Float? {
+        guard let head else { return nil }
+        let toPinch = pinch - head, toMario = mario - head
+        let pd = simd_length(toPinch), md = simd_length(toMario)
+        guard pd >= lineOfSightMinReachMeters, md > pd else { return nil }
+        let a = toPinch / pd, b = toMario / md
+        let c = simd_dot(a, b)
+        guard c > 0 else { return nil }
+        return simd_length(simd_cross(a, b)) / c
+    }
 
     static func isLineOfSightGrab(head: SIMD3<Float>?, pinch: SIMD3<Float>, mario: SIMD3<Float>) -> Bool {
         guard let head else { return false }
@@ -194,6 +207,9 @@ public final class CarryController: @unchecked Sendable {
     }
 
     public private(set) var grabbingLeft: Bool? = nil
+    /// Mario's centre in host space as of the last `step` (nil before the first one). Used by the host to
+    /// give a pinch near Mario priority over starting a window drag.
+    public private(set) var lastMarioHostPos: SIMD3<Float>?
     /// Active hold mode while grabbing (1 = game space, 2 = room space).
     public private(set) var activeHoldMode: Int32 = 0
     /// Frozen at the exact moment a grab starts while Mario is in game (Fix #4).
@@ -386,6 +402,7 @@ public final class CarryController: @unchecked Sendable {
             )
             marioHostPos = SIMD3<Float>(p4.x, p4.y, p4.z)
         }
+        lastMarioHostPos = marioHostPos
 
         // 3. Standing on hand: hold_camera(2) + displace (accumulated in GameLoop)
         let curLeftPalm: SIMD3<Float>? = input.leftHand.isTracked ? input.leftHand.palmCenter : nil
@@ -516,9 +533,12 @@ public final class CarryController: @unchecked Sendable {
         }
 
         // 5. Start grabbing Mario (Fix #4: freeze grabOriginGamePos at grab start only)
-        if !input.isDraggingWindow && snapshot.marioStatus == 2 {
-            // 4 cm was hard to hit on device (needed many attempts); Mario is ~10-14 cm tall at the window.
-            let grabRadius = Self.directGrabRadiusMeters * max(0.5, input.windowWidth)
+        // Status 1 = a cutscene-group action or hidden. In the room that can only be a stuck action (e.g. the
+        // C-up first-person look, Mario staring at the sky): let a grab pull him out of it.
+        let grabbable = snapshot.marioStatus == 2 || (snapshot.marioStatus == 1 && snapshot.carryMode == 3)
+        if !input.isDraggingWindow && grabbable {
+            // Fixed radius: scaling it with the window shrank it to 6 cm for a small (cartridge-opened) window.
+            let grabRadius = Self.directGrabRadiusMeters
             for (isLeft, hand) in [(true, input.leftHand), (false, input.rightHand)] {
                 if hand.isTracked && hand.isPinching &&
                    (simd_distance(hand.pinchPosition, marioHostPos) < grabRadius ||

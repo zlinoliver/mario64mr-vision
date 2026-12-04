@@ -142,7 +142,8 @@ final class VisionGameSession: ObservableObject {
         }
         self.compositor = comp
         comp.setDisplayMode(displayMode)
-        gameLoop.resume()
+        // While the cartridge is closed the game stays paused; stretching it open resumes it.
+        if !comp.holdsGamePaused { gameLoop.resume() }
         comp.start()
     }
 

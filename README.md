@@ -17,13 +17,15 @@ is compiled into the app, so a prebuilt app would contain code built from the de
 
 ## Features
 
-- **The window**: a portal onto the game, placed at eye height in front of you. Pinch its border to move it,
-  pinch with both hands to resize and turn it.
+- **The cartridge**: the game starts as a cartridge standing on your table (its label made from your own
+  game data). Pinch both ends and pull your hands apart: it stretches open into the game window.
+- **The window**: a portal onto the game. Pinch near its edge to move it, pinch both sides to resize and turn it.
 - **The title screen**: the original Goddard code. Reach into the window and pinch Mario's face to stretch it.
 - **The whole game**, at the PC port's 60 fps, interpolated to the headset's 90/100/120 Hz.
 - **Mario out in your room**: pinch him (or pinch where you see him through the window), pull him out and let go
   above your floor or table. He runs on your real furniture using the room mesh ARKit scans, the stick follows
-  your view direction, and he walks back into the window when he reaches it.
+  your view direction, and he walks back into the window when he reaches it. Press **Y / Triangle** to send
+  him straight back into the game.
 - **Tabletop mode**: the whole level shrunk onto a pedestal on your table (from the launcher window; levels only).
 - **Options** in the game's pause menu (R on the pause screen): texture filtering, foveation, sound, HUD.
 
@@ -69,13 +71,14 @@ Everything ROM-derived stays in `build/` (gitignored). Never commit or share it.
 
 | | |
 |---|---|
-| Open the window | Launch the app, then **Enter Immersive Space** in the launcher window |
-| Move / resize the window | Pinch its white border with one hand to drag, or with both hands to resize and turn |
+| Start | Launch the app, then **Enter Immersive Space** in the launcher window: a cartridge appears on your table |
+| Open the game | Pinch both ends of the cartridge and pull your hands apart (let go when it is wider than ~30 cm) |
+| Move / resize the window | Pinch near its edge with one hand to drag, or both sides at once to resize and turn |
 | Play | The controller: left stick moves, A/B/Z/R/Start as on the N64, right stick is the C buttons |
 | Title screen | Reach into the window and pinch Mario's face; pinch also presses A on the title and file-select screens |
 | Take Mario out | Pinch Mario, or pinch where you see him through the window, pull your hand out of the window and let go above a floor or table |
 | Pick him up again | Pinch him in the room |
-| Back into the game | Walk him into the window, or carry him back in and let go |
+| Back into the game | **Y / Triangle**, walk him into the window, or carry him back in and let go |
 | Tabletop mode | **Tabletop Mode** in the launcher window (inside a level) |
 | Leave | Press the Digital Crown, or **Exit Immersive Space** |
 
@@ -85,6 +88,8 @@ by looking around, so that Mario has a floor to stand on.
 ## Known issues
 
 - Tabletop mode: some ground and water near the camera can be missing, showing the pedestal underneath.
+- If no table is found within a few seconds, the cartridge floats in front of you instead.
+- Launch with `--skip-cartridge` (or a `skip-cartridge` line in `Documents/mario-env.txt`) to open the window directly.
 - Title screen: the white glove cursor can sit slightly off your finger. Grabbing follows your fingertip.
 - Updating the room mesh costs some milliseconds on the game thread. While Mario is in the room it is refreshed
   every few seconds, which can cause an occasional dropped frame.

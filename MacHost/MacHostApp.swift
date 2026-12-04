@@ -56,6 +56,7 @@ struct MacCLIOptions {
     var verifyImport: Bool = false
     var verifyLifecycle: Bool = false
     var verifyTitleDepth: Bool = false
+    var verifyCartridge: Bool = false
 
     static func parse(_ args: [String]) -> MacCLIOptions {
         var opts = MacCLIOptions()
@@ -88,6 +89,9 @@ struct MacCLIOptions {
                 i += 1
             } else if arg == "--verify-import" {
                 opts.verifyImport = true
+                i += 1
+            } else if arg == "--verify-cartridge" {
+                opts.verifyCartridge = true
                 i += 1
             } else if arg == "--verify-title-depth" {
                 opts.verifyTitleDepth = true
@@ -443,6 +447,9 @@ enum MacHostMain {
         if opts.verifyImport {
             let code = ImportVerifier.run(baseZipURL: URL(fileURLWithPath: opts.dataPath))
             exit(code)
+        }
+        if opts.verifyCartridge {
+            exit(CartridgeVerifier.run(dataURL: URL(fileURLWithPath: opts.dataPath)))
         }
         if opts.verifyTitleDepth {
             exit(TitleDepthVerifier.run(dataURL: URL(fileURLWithPath: opts.dataPath)))

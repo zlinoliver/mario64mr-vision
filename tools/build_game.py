@@ -291,12 +291,21 @@ def main():
 
     sm64ex_dir = work / "sm64ex"
     print("== Fetching pinned sm64ex revision", flush=True)
-    upstream_installer.fetch(
-        upstream_installer.SM64EX,
-        upstream_installer.SM64EX_REVISION,
-        sm64ex_dir,
-        shallow=True,
-    )
+    rev = upstream_installer.SM64EX_REVISION
+    have_rev = (sm64ex_dir / ".git").is_dir() and subprocess.run(
+        ["git", "cat-file", "-e", f"{rev}^{{commit}}"], cwd=sm64ex_dir,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if have_rev:
+        # Already fetched: skip the network round trip (same checkout the upstream fetch() ends with).
+        print(f"   sm64ex {rev[:7]} already present; checking it out without fetching", flush=True)
+        subprocess.run(["git", "checkout", "--quiet", "--force", "--detach", rev], cwd=sm64ex_dir, check=True)
+    else:
+        upstream_installer.fetch(
+            upstream_installer.SM64EX,
+            rev,
+            sm64ex_dir,
+            shallow=True,
+        )
 
     print("== Preparing and extracting ROM assets", flush=True)
     upstream_installer.prepare_pack(sm64ex_dir, rom)
@@ -326,6 +335,10 @@ def main():
     print("== Applying visionOS options menu patch", flush=True)
     import patch_visionos_options
     patch_visionos_options.apply(sm64ex_dir)
+
+    print("== Applying Vision Pro host query patch", flush=True)
+    import patch_visionos_bridge
+    patch_visionos_bridge.apply(sm64ex_dir)
 
     platforms = []
     if args.platform in ("macos", "all"):

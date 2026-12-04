@@ -29,6 +29,13 @@ enum PortalRuntimeFlags {
         return cachedTokens.contains("MARIO_FORCE_DEPTH_COPY=1") || cachedTokens.contains("force-depth-copy")
     }()
 
+    /// Skip the cartridge and open the game window directly (as before the cartridge existed).
+    static let skipCartridge: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--skip-cartridge") { return true }
+        if ProcessInfo.processInfo.environment["MARIO_SKIP_CARTRIDGE"] == "1" { return true }
+        return cachedTokens.contains("MARIO_SKIP_CARTRIDGE=1") || cachedTokens.contains("skip-cartridge")
+    }()
+
     static let disableFoveation: Bool = {
         if ProcessInfo.processInfo.arguments.contains("--disable-foveation") { return true }
         if ProcessInfo.processInfo.environment["MARIO_DISABLE_FOVEATION"] == "1" { return true }
@@ -130,6 +137,13 @@ final class PortalCompositor: @unchecked Sendable {
     private let commandQueue: MTLCommandQueue
     private let snapshotRenderer: SnapshotRenderer
     private let worldRenderer: WorldSpaceRenderer
+    // The game starts as a cartridge on the table; stretching it open with both hands makes the window.
+    private let cartridge = CartridgeController(skip: PortalRuntimeFlags.skipCartridge)
+    private var cartridgeRenderer: CartridgeRenderer?
+    private var cartridgeHoldsGame = false
+    private var cartridgePlacementStart: Double?
+    /// True while the cartridge is closed: the host should not resume the game when attaching.
+    var holdsGamePaused: Bool { cartridge.phase != .open }
 
     private let arSession = ARKitSession()
     private let worldTracking = WorldTrackingProvider()
@@ -169,6 +183,17 @@ final class PortalCompositor: @unchecked Sendable {
     }
     private var windowGesture: WindowGesture = .none
     private var isBorderHighlighted = false
+    /// A hand is near the window edge (where a pinch drags the window): show a thin border as a hint.
+    /// Otherwise the window has no frame, just the game.
+    private var isBorderHovered = false
+    private var lastWindowSmoothTime: Double = 0
+    private var leftGestureFilter = OneEuroFilter3()
+    private var rightGestureFilter = OneEuroFilter3()
+    private var lastGestureFilterTime: Double = 0
+    private var prevLeftGesturePinch = false
+    private var prevRightGesturePinch = false
+    private var leftPinchStartTime: Double?
+    private var rightPinchStartTime: Double?
 
     // B3: Head-inside-window traversal state with hysteresis
     private var isHeadInsideWindow = false
@@ -258,6 +283,7 @@ final class PortalCompositor: @unchecked Sendable {
         self.commandQueue = queue
         self.snapshotRenderer = snap
         self.worldRenderer = world
+        self.cartridgeRenderer = CartridgeRenderer(device: dev, baseZipURL: baseZipURL)
 
         let dcDS = MTLDepthStencilDescriptor()
         dcDS.depthCompareFunction = .always
@@ -538,29 +564,86 @@ final class PortalCompositor: @unchecked Sendable {
         let ax = abs(local4.x)
         let ay = abs(local4.y)
         let az = abs(local4.z)
-        guard az <= 0.12 else { return false }
+        // 8 cm inside / 12 cm outside / 15 cm deep: wider than the first 6/9/12 cm (hard to hit), narrower
+        // than 10/15/20 cm (reaching for Mario near an edge started drags).
+        guard az <= 0.15 else { return false }
         let hw = windowWidth * 0.5
         let hh = windowHeight * 0.5
-        let inOuter = (ax <= hw + 0.09) && (ay <= hh + 0.09)
-        let inInner = (ax < max(0, hw - 0.06)) && (ay < max(0, hh - 0.06))
+        let inOuter = (ax <= hw + 0.12) && (ay <= hh + 0.12)
+        let inInner = (ax < max(0, hw - 0.08)) && (ay < max(0, hh - 0.08))
         return inOuter && !inInner
+    }
+
+    /// Diagnostics for "it takes several tries to grab Mario": on every new pinch, logs how far it was from
+    /// Mario (3D distance and line-of-sight angle) and whether it grabbed him or was taken by a window drag.
+    private func logGrabAttempts(hands: [(Bool, CarryHandState)], snapshot: FrameSnapshot,
+                                 headPos: SIMD3<Float>, isDraggingWindow: Bool) {
+        for (isLeft, hand) in hands {
+            let pinching = hand.isTracked && hand.isPinching
+            let was = isLeft ? lastLeftPinchLogged : lastRightPinchLogged
+            if pinching && !was, let m = carryController.lastMarioHostPos {
+                let d = simd_distance(hand.pinchPosition, m)
+                let tan = CarryController.lineOfSightTan(head: headPos, pinch: hand.pinchPosition, mario: m)
+                let grabbed = carryController.grabbingLeft == isLeft
+                NSLog("[grab] %@ pinch: carry=%d status=%d dist=%.3f m (limit %.3f) losTan=%@ (limit %.2f) windowDrag=%d -> %@",
+                      isLeft ? "L" : "R", snapshot.carryMode, snapshot.marioStatus, d,
+                      CarryController.directGrabRadiusMeters,
+                      tan.map { String(format: "%.3f", $0) } ?? "n/a", CarryController.lineOfSightGrabTan,
+                      isDraggingWindow ? 1 : 0, grabbed ? "GRABBED" : "missed")
+            }
+            if isLeft { lastLeftPinchLogged = pinching } else { lastRightPinchLogged = pinching }
+        }
+    }
+
+    /// A pinch near Mario (or on his line of sight) is a grab, never a window drag: with Mario standing
+    /// low in the window, pinches at him often landed in the border band and moved the window instead.
+    private func isPinchAimedAtMario(_ p: SIMD3<Float>, headPos: SIMD3<Float>) -> Bool {
+        guard roomCarryEnabled, let m = carryController.lastMarioHostPos else { return false }
+        if simd_distance(p, m) < 0.15 { return true }
+        if let t = CarryController.lineOfSightTan(head: headPos, pinch: p, mario: m), t < CarryController.lineOfSightGrabTan * 1.5 {
+            return true
+        }
+        return false
     }
 
     private func updateHandGestures(headPose: simd_float4x4, hands: HandTrackingSnapshot) {
         guard var winTransform = hostFromWindow else { return }
+        isBorderHovered = [hands.left, hands.right].contains { $0.isTracked && isNearWindowBorder(worldPoint: $0.pinchPosition, windowTransform: winTransform) }
         if carryController.grabbingLeft != nil {
             windowGesture = .none
             isBorderHighlighted = false
+            prevLeftGesturePinch = hands.left.isTracked && hands.left.isPinching
+            prevRightGesturePinch = hands.right.isTracked && hands.right.isPinching
             return
         }
         let leftPinch = hands.left.isTracked && hands.left.isPinching
         let rightPinch = hands.right.isTracked && hands.right.isPinching
+        // Smoothed pinch points for window gestures (see OneEuroFilter3).
+        let filterNow = MachClock.nowSeconds()
+        let fdt = Float(min(0.05, max(0.001, filterNow - lastGestureFilterTime)))
+        lastGestureFilterTime = filterNow
+        let lFiltered = leftPinch ? leftGestureFilter.filter(hands.left.pinchPosition, dt: fdt) : hands.left.pinchPosition
+        let rFiltered = rightPinch ? rightGestureFilter.filter(hands.right.pinchPosition, dt: fdt) : hands.right.pinchPosition
+        if !leftPinch { leftGestureFilter.reset() }
+        if !rightPinch { rightGestureFilter.reset() }
+        // Window gestures start only on a FRESH pinch: a hand holding a PS VR2 controller reads as pinching
+        // all the time, and a pinch already held (e.g. sweeping toward Mario) must not start a drag when it
+        // passes the window edge. Both triggered unwanted drags/resizes while pulling Mario out on device.
+        let gestureNow = MachClock.nowSeconds()
+        let leftFresh = leftPinch && !prevLeftGesturePinch
+        let rightFresh = rightPinch && !prevRightGesturePinch
+        if leftFresh { leftPinchStartTime = gestureNow }
+        if rightFresh { rightPinchStartTime = gestureNow }
+        if !leftPinch { leftPinchStartTime = nil }
+        if !rightPinch { rightPinchStartTime = nil }
+        prevLeftGesturePinch = leftPinch
+        prevRightGesturePinch = rightPinch
         let headPos = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
         let winCenter = SIMD3<Float>(winTransform.columns.3.x, winTransform.columns.3.y, winTransform.columns.3.z)
 
         if leftPinch && rightPinch {
-            let lPos = hands.left.pinchPosition
-            let rPos = hands.right.pinchPosition
+            let lPos = lFiltered
+            let rPos = rFiltered
             let span = max(0.05, simd_length(rPos - lPos))
             let mid = (lPos + rPos) * 0.5
 
@@ -568,18 +651,27 @@ final class PortalCompositor: @unchecked Sendable {
             case .twoHand(let startSpan, let startWidth, let startCenterOffset):
                 let ratio = span / startSpan
                 let newWidth = min(maxWindowWidth, max(minWindowWidth, startWidth * ratio))
-                windowWidth = newWidth
                 let newCenter = mid + startCenterOffset * (newWidth / startWidth)
                 winTransform = makeTwoHandYawTransform(center: newCenter, leftPos: lPos, rightPos: rPos, headPos: headPos)
-                hostFromWindow = winTransform
+                applySmoothedWindow(target: winTransform, width: newWidth)
                 isBorderHighlighted = true
             case .singleHand, .none:
                 let nearBorder = isNearWindowBorder(worldPoint: lPos, windowTransform: winTransform)
                     || isNearWindowBorder(worldPoint: rPos, windowTransform: winTransform)
-                if case .singleHand = windowGesture {
+                // Both pinches must have started within 0.6 s of each other (a controller-holding hand that
+                // has "pinched" for seconds does not count as the second hand of a resize).
+                let startedTogether: Bool = {
+                    guard let a = leftPinchStartTime, let b = rightPinchStartTime else { return false }
+                    return abs(a - b) < 1.0
+                }()
+                let bothNearBorder = isNearWindowBorder(worldPoint: lPos, windowTransform: winTransform)
+                    && isNearWindowBorder(worldPoint: rPos, windowTransform: winTransform)
+                let secondHandJustJoined = (leftFresh || rightFresh)
+                if case .singleHand = windowGesture, secondHandJustJoined {
                     windowGesture = .twoHand(startSpan: span, startWidth: windowWidth, startCenterOffset: winCenter - mid)
                     isBorderHighlighted = true
-                } else if nearBorder {
+                } else if nearBorder && (startedTogether || bothNearBorder) && !isPinchAimedAtMario(lPos, headPos: headPos)
+                            && !isPinchAimedAtMario(rPos, headPos: headPos) {
                     windowGesture = .twoHand(startSpan: span, startWidth: windowWidth, startCenterOffset: winCenter - mid)
                     isBorderHighlighted = true
                 }
@@ -589,19 +681,20 @@ final class PortalCompositor: @unchecked Sendable {
 
         if leftPinch || rightPinch {
             let isLeft = leftPinch
-            let pPos = isLeft ? hands.left.pinchPosition : hands.right.pinchPosition
+            let pPos = isLeft ? lFiltered : rFiltered
 
             switch windowGesture {
             case .singleHand(let activeLeft, let grabOffset) where activeLeft == isLeft:
                 let newCenter = pPos + grabOffset
-                hostFromWindow = makeYawFacingTransform(center: newCenter, targetPos: headPos)
+                applySmoothedWindow(target: makeYawFacingTransform(center: newCenter, targetPos: headPos), width: windowWidth)
                 isBorderHighlighted = true
             case .twoHand:
                 // Smoothly transition from two-hand back to single-hand drag
                 windowGesture = .singleHand(isLeft: isLeft, grabOffset: winCenter - pPos)
                 isBorderHighlighted = true
             case .none, .singleHand:
-                if isNearWindowBorder(worldPoint: pPos, windowTransform: winTransform) {
+                let fresh = isLeft ? leftFresh : rightFresh
+                if fresh && isNearWindowBorder(worldPoint: pPos, windowTransform: winTransform) && !isPinchAimedAtMario(pPos, headPos: headPos) {
                     windowGesture = .singleHand(isLeft: isLeft, grabOffset: winCenter - pPos)
                     isBorderHighlighted = true
                 } else {
@@ -614,6 +707,32 @@ final class PortalCompositor: @unchecked Sendable {
 
         windowGesture = .none
         isBorderHighlighted = false
+    }
+
+    /// Hand-tracking samples jitter and arrive at a different rate than the display, so a window glued to
+    /// the raw pinch point moved in small jerks. Follow the gesture's target with a short (~25 ms) critically
+    /// damped lag instead: position and width lerp, the yaw-only rotation blends its horizontal axis.
+    private func applySmoothedWindow(target: simd_float4x4, width: Float) {
+        let now = MachClock.nowSeconds()
+        let dt = min(0.05, max(0.0, now - lastWindowSmoothTime))
+        lastWindowSmoothTime = now
+        guard let cur = hostFromWindow, dt > 0 else {
+            hostFromWindow = target
+            windowWidth = width
+            return
+        }
+        let a = Float(1.0 - exp(-dt / 0.012))   // inputs are One-Euro filtered; keep only a light 12 ms blend
+        let p0 = SIMD3<Float>(cur.columns.3.x, cur.columns.3.y, cur.columns.3.z)
+        let p1 = SIMD3<Float>(target.columns.3.x, target.columns.3.y, target.columns.3.z)
+        let x0 = SIMD3<Float>(cur.columns.0.x, 0, cur.columns.0.z)
+        let x1 = SIMD3<Float>(target.columns.0.x, 0, target.columns.0.z)
+        var x = x0 + (x1 - x0) * a
+        x = simd_length(x) < 1e-4 ? x1 : simd_normalize(x)
+        let y = SIMD3<Float>(0, 1, 0)
+        let z = simd_normalize(simd_cross(x, y))
+        let p = p0 + (p1 - p0) * a
+        hostFromWindow = simd_float4x4(SIMD4<Float>(x, 0), SIMD4<Float>(y, 0), SIMD4<Float>(z, 0), SIMD4<Float>(p, 1))
+        windowWidth += (width - windowWidth) * a
     }
 
     private func updateHeadTraversal(headPose: simd_float4x4, windowTransform: simd_float4x4) {
@@ -749,6 +868,10 @@ final class PortalCompositor: @unchecked Sendable {
             headPosition: SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
         ))
 
+        logGrabAttempts(hands: [(true, leftInput), (false, rightInput)], snapshot: snapshot,
+                        headPos: SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z),
+                        isDraggingWindow: isDraggingWindow)
+
         if output.didLockRoomScale {
             roomSpace = output.updatedRoomSpace
             NSLog("[carry] Locked s_room=%.6f m/unit on 1->2 crossing (coverage=±%.2f m)",
@@ -785,7 +908,10 @@ final class PortalCompositor: @unchecked Sendable {
         let headLocal4 = windowFromHost * headPose.columns.3
         let headLocal = SIMD3<Float>(headLocal4.x, headLocal4.y, headLocal4.z)
         for hand in [hands.right, hands.left] where hand.isTracked {
-            let pt = hand.isPinching ? hand.pinchPosition : hand.indexTip
+            // Always the thumb-index midpoint: switching from the index tip to the pinch point at the moment
+            // of the pinch moved the cursor 1-2 cm exactly when the game samples it (A press), so pinches
+            // on the title face often grabbed beside the intended spot.
+            let pt = hand.pinchPosition
             let local = windowFromHost * SIMD4<Float>(pt.x, pt.y, pt.z, 1)
             // The title head is drawn INSIDE the window, so people reach into it: accept hands from
             // 30 cm in front of the plane to 60 cm behind it, and map them onto the window along the
@@ -825,6 +951,11 @@ final class PortalCompositor: @unchecked Sendable {
         }
 
         if let h = bestHand {
+            if h.pinching && !lastMenuPinchLogged {
+                NSLog("[menu] pinch at cursor (%.0f, %.0f) stage=%d handZ=%.3f m depth=%.0f",
+                      h.cx, h.cy, snapshot.stage, h.distZ, h.depth)
+            }
+            lastMenuPinchLogged = h.pinching
             gameLoop.updateMenuCursor(enabled: true, x: h.cx, y: h.cy, depth: h.depth, pinchA: h.pinching)
         } else {
             gameLoop.updateMenuCursor(enabled: false, x: 0, y: 0, depth: 0, pinchA: false)
@@ -868,8 +999,10 @@ final class PortalCompositor: @unchecked Sendable {
             case .running:
                 if lifecycleTracker.transition(to: .running) == .resumeAndResetTiming {
                     resetFrameTiming()
-                    gameLoop.resume()
-                    NSLog("[cp] LayerRenderer running -> GameLoop resumed")
+                    if !cartridgeHoldsGame {
+                        gameLoop.resume()
+                        NSLog("[cp] LayerRenderer running -> GameLoop resumed")
+                    }
                 }
                 renderOneFrame()
             case .invalidated:
@@ -895,8 +1028,12 @@ final class PortalCompositor: @unchecked Sendable {
     private var loggedDioramaDeferred = false
     private var firstPlacementAttemptTime: Double?
     private var referenceDistance: Float?
+    private var smoothedFocusDepth: Float?
     private var lastLoggedRoomScale: Float = 0
     private var lastLoggedCarryMode: Int32 = 0
+    private var lastLeftPinchLogged = false
+    private var lastMenuPinchLogged = false
+    private var lastRightPinchLogged = false
     private var lastReferenceUpdate: Double = 0
 
     private func renderOneFrame() {
@@ -959,6 +1096,12 @@ final class PortalCompositor: @unchecked Sendable {
         for extra in extraDrawables { extra.deviceAnchor = deviceAnchor }
 
         let originFromDevice = deviceAnchor?.originFromAnchorTransform ?? defaultHeadPose()
+        if cartridge.phase != .open,
+           handleCartridgeFrame(drawables: drawables, frame: frame, commandBuffer: commandBuffer,
+                                originFromDevice: originFromDevice, hasAnchor: deviceAnchor != nil,
+                                presentationTime: presentationTime) {
+            return
+        }
         if hostFromWindow == nil {
             // The window acts like a real window: the eye's offset from its centre shifts the view into
             // the game (20 cm ~ 290 game units). Placing it from the default 1.40 m pose (no device
@@ -986,7 +1129,10 @@ final class PortalCompositor: @unchecked Sendable {
                   c.x, c.y, c.z, windowWidth, windowHeight, originFromDevice.columns.3.y, deviceAnchor != nil ? 1 : 0)
         }
         let hands = handTracker.snapshot(at: presentationTime)
-        updateHandGestures(headPose: originFromDevice, hands: hands)
+        let cartridgeOpening = cartridge.phase == .opening
+        if !cartridgeOpening {
+            updateHandGestures(headPose: originFromDevice, hands: hands)
+        }
         let windowTransform = hostFromWindow!
         updateHeadTraversal(headPose: originFromDevice, windowTransform: windowTransform)
 
@@ -1112,21 +1258,24 @@ final class PortalCompositor: @unchecked Sendable {
                 // Keep Mario just behind the window plane (visible and within reach): the reference
                 // distance follows the camera->Mario depth, smoothed (~0.5 s) so camera zooms rescale
                 // the world gently. Frozen while Mario is held/out so the room scale stays consistent.
+                // Only the camera->Mario depth is smoothed; the reference distance is derived from it with the
+                // current window width every frame, so resizing scales the world in step with the window.
                 if snap.stage == 3 && snap.marioStatus == 2 && snap.carryMode == 0 && carryController.grabbingLeft == nil,
-                   let target = SM64WorldMath.marioFocusReferenceDistance(
-                       gameCamera: gameCam,
-                       marioCenter: snap.marioPosition + SIMD3<Float>(0, 80, 0),
-                       firstPerspectiveProj: gameProj,
-                       windowWidth: windowWidth) {
-                    if referenceDistance == nil {
-                        referenceDistance = target
+                   let depth = SM64WorldMath.marioFocusDepth(gameCamera: gameCam,
+                                                            marioCenter: snap.marioPosition + SIMD3<Float>(0, 80, 0)) {
+                    if smoothedFocusDepth == nil {
+                        smoothedFocusDepth = depth
                     } else {
                         let dtFrame = max(0.0, min(0.1, now - lastReferenceUpdate))
                         let alpha = Float(1.0 - exp(-dtFrame / 0.5))
-                        referenceDistance! += (target - referenceDistance!) * alpha
+                        smoothedFocusDepth! += (depth - smoothedFocusDepth!) * alpha
                     }
                 }
                 lastReferenceUpdate = now
+                if let depth = smoothedFocusDepth, !(snap.carryMode != 0 || carryController.grabbingLeft != nil) || referenceDistance == nil {
+                    referenceDistance = SM64WorldMath.referenceDistance(forFocusDepth: depth, firstPerspectiveProj: gameProj,
+                                                                        windowWidth: windowWidth)
+                }
                 let mapping = SM64WorldMath.computePortalMapping(
                     hostFromWindow: windowTransform,
                     gameCamera: gameCam,
@@ -1135,7 +1284,7 @@ final class PortalCompositor: @unchecked Sendable {
                     referenceDistance: referenceDistance ?? SM64WorldMath.defaultReferenceDistance
                 )
 
-                updateRoomAndHands(
+                if !cartridgeOpening { updateRoomAndHands(
                     headPose: originFromDevice,
                     windowTransform: windowTransform,
                     mapping: mapping,
@@ -1149,7 +1298,10 @@ final class PortalCompositor: @unchecked Sendable {
                     windowTransform: windowTransform,
                     snapshot: snap,
                     hands: hands
-                )
+                ) } else {
+                    // Stretching the cartridge: the pinches must not press A on the title screen.
+                    gameLoop.updateMenuCursor(enabled: false, x: 0, y: 0, depth: 0, pinchA: false)
+                }
 
                 let headPos4 = originFromDevice.columns.3
                 let headInWindow4 = windowTransform.inverse * headPos4
@@ -1228,6 +1380,143 @@ final class PortalCompositor: @unchecked Sendable {
             windowRepeatedGameFrames = 0
             windowSkippedGameFrames = 0
             windowDroppedBatches = 0
+        }
+    }
+
+    /// Cartridge phase of a frame. Returns true when it rendered and submitted the frame itself (cartridge
+    /// closed, or not placed yet); false to continue with the normal window rendering (stretching / just opened).
+    private func handleCartridgeFrame(drawables: [LayerRenderer.Drawable], frame: LayerRenderer.Frame,
+                                      commandBuffer: MTLCommandBuffer, originFromDevice: simd_float4x4,
+                                      hasAnchor: Bool, presentationTime: TimeInterval) -> Bool {
+        let headPos = SIMD3<Float>(originFromDevice.columns.3.x, originFromDevice.columns.3.y, originFromDevice.columns.3.z)
+        if !cartridgeHoldsGame && cartridge.phase == .closed {
+            gameLoop.pause()
+            cartridgeHoldsGame = true
+            NSLog("[cartridge] closed: game paused until it is stretched open")
+        }
+
+        if !cartridge.isPlaced {
+            if cartridgePlacementStart == nil { cartridgePlacementStart = MachClock.nowSeconds() }
+            let waited = MachClock.nowSeconds() - (cartridgePlacementStart ?? 0)
+            if hasAnchor, let table = roomMeshManager.findTabletopPlacement(headPose: originFromDevice) {
+                cartridge.place(onSurface: table, facing: headPos)
+                NSLog("[cartridge] placed on the table at (%.2f, %.2f, %.2f)", table.x, table.y, table.z)
+            } else if (hasAnchor && waited > 3.0) || waited > 5.0 {
+                // No table: in front of the user, below eye level, within reach.
+                var fwd = SIMD3<Float>(-originFromDevice.columns.2.x, 0, -originFromDevice.columns.2.z)
+                fwd = simd_length(fwd) < 1e-4 ? SIMD3<Float>(0, 0, -1) : simd_normalize(fwd)
+                let p = headPos + fwd * 0.45 + SIMD3<Float>(0, -0.30, 0)
+                cartridge.place(at: p, facing: headPos)
+                NSLog("[cartridge] no table found; floating at (%.2f, %.2f, %.2f)", p.x, p.y, p.z)
+            } else {
+                submitClear(drawables: drawables, frame: frame, commandBuffer: commandBuffer)
+                return true
+            }
+        }
+
+        let hands = handTracker.snapshot(at: presentationTime)
+        let l = CartridgeHand(isTracked: hands.left.isTracked, isPinching: hands.left.isPinching, pinchPosition: hands.left.pinchPosition)
+        let r = CartridgeHand(isTracked: hands.right.isTracked, isPinching: hands.right.isPinching, pinchPosition: hands.right.pinchPosition)
+        let out = cartridge.step(left: l, right: r, headPos: headPos, now: MachClock.nowSeconds())
+
+        if out.startedOpening {
+            gameLoop.resume()
+            cartridgeHoldsGame = false
+            NSLog("[cartridge] stretching open")
+        }
+        if out.didCollapse {
+            hostFromWindow = nil
+            gameLoop.pause()
+            cartridgeHoldsGame = true
+            NSLog("[cartridge] let go too small: back into the cartridge")
+        }
+        if let t = out.windowTransform, let w = out.windowWidth {
+            hostFromWindow = t
+            windowWidth = w
+            if out.didOpen {
+                initialWindowTransform = t
+                let c = t.columns.3
+                NSLog("[cartridge] opened: window at (%.2f, %.2f, %.2f), width %.2f m", c.x, c.y, c.z, w)
+            }
+            return false
+        }
+
+        // Closed: draw only the cartridge.
+        for d in drawables { encodeCartridgeOnly(drawable: d, commandBuffer: commandBuffer, originFromDevice: originFromDevice) }
+        for d in drawables { d.encodePresent(commandBuffer: commandBuffer) }
+        commandBuffer.commit()
+        frame.endSubmission()
+        return true
+    }
+
+    private func submitClear(drawables: [LayerRenderer.Drawable], frame: LayerRenderer.Frame, commandBuffer: MTLCommandBuffer) {
+        for d in drawables {
+            encodeClearOnly(drawable: d, commandBuffer: commandBuffer)
+            d.encodePresent(commandBuffer: commandBuffer)
+        }
+        commandBuffer.commit()
+        frame.endSubmission()
+    }
+
+    private func encodeCartridgeOnly(drawable: LayerRenderer.Drawable, commandBuffer: MTLCommandBuffer, originFromDevice: simd_float4x4) {
+        let views = drawable.views
+        guard let renderer = cartridgeRenderer, !views.isEmpty,
+              let colorTex = drawable.colorTextures.first,
+              let depthTex = drawable.depthTextures.first else {
+            encodeClearOnly(drawable: drawable, commandBuffer: commandBuffer)
+            return
+        }
+        let hasStencil = depthTex.pixelFormat == .depth32Float_stencil8
+        func makePass(slice: Int?) -> MTLRenderPassDescriptor {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = colorTex
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            pass.depthAttachment.texture = depthTex
+            pass.depthAttachment.loadAction = .clear
+            pass.depthAttachment.storeAction = .store
+            pass.depthAttachment.clearDepth = 0.0
+            if hasStencil {
+                pass.stencilAttachment.texture = depthTex
+                pass.stencilAttachment.loadAction = .clear
+                pass.stencilAttachment.storeAction = .dontCare
+            }
+            if let slice {
+                pass.colorAttachments[0].slice = slice
+                pass.depthAttachment.slice = slice
+                if hasStencil { pass.stencilAttachment.slice = slice }
+            }
+            pass.rasterizationRateMap = drawable.rasterizationRateMaps.first
+            return pass
+        }
+        let stencilFormat: MTLPixelFormat = hasStencil ? depthTex.pixelFormat : .invalid
+        let model = cartridge.hostFromCartridge
+        let amplified = layerRenderer.configuration.layout == .layered && views.count == 2 && PortalLayerConfiguration.canAmplify
+        if amplified {
+            let pass = makePass(slice: nil)
+            pass.renderTargetArrayLength = views.count
+            guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+            enc.setViewports(views.map { $0.textureMap.viewport })
+            var maps = (0..<views.count).map { MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32($0),
+                                                                                  renderTargetArrayIndexOffset: UInt32(views[$0].textureMap.sliceIndex)) }
+            enc.setVertexAmplificationCount(views.count, viewMappings: &maps)
+            let vp0 = drawable.computeProjection(viewIndex: 0) * (originFromDevice * views[0].transform).inverse
+            let vp1 = drawable.computeProjection(viewIndex: 1) * (originFromDevice * views[1].transform).inverse
+            renderer.encode(encoder: enc, hostFromCartridge: model, viewProj0: vp0, viewProj1: vp1, ampCount: 2,
+                            reverseZ: true, colorFormat: colorTex.pixelFormat, depthFormat: depthTex.pixelFormat, stencilFormat: stencilFormat)
+            enc.endEncoding()
+        } else {
+            let layered = layerRenderer.configuration.layout == .layered
+            for (idx, view) in views.enumerated() {
+                let pass = makePass(slice: layered ? view.textureMap.sliceIndex : nil)
+                guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { continue }
+                enc.setViewport(view.textureMap.viewport)
+                let vp = drawable.computeProjection(viewIndex: idx) * (originFromDevice * view.transform).inverse
+                renderer.encode(encoder: enc, hostFromCartridge: model, viewProj0: vp, ampCount: 1,
+                                reverseZ: true, colorFormat: colorTex.pixelFormat, depthFormat: depthTex.pixelFormat, stencilFormat: stencilFormat)
+                enc.endEncoding()
+            }
         }
     }
 
@@ -1360,7 +1649,10 @@ final class PortalCompositor: @unchecked Sendable {
                 skyViewProj1: eye1Proj * skyView1,
                 drawHUD: true
             )
-            worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: 0.03, highlighted: isBorderHighlighted)
+            if isBorderHighlighted || isBorderHovered {
+                worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: isBorderHighlighted ? 0.018 : 0.008,
+                                                 highlighted: isBorderHighlighted)
+            }
             enc.endEncoding()
 
             // A2 fallback: copy scene depth from private depth32Float_stencil8 into drawable.depthTextures[0]
@@ -1451,7 +1743,10 @@ final class PortalCompositor: @unchecked Sendable {
                     skyViewProj0: eyeProj * skyView,
                     drawHUD: true
                 )
-                worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: 0.03, highlighted: isBorderHighlighted)
+                if isBorderHighlighted || isBorderHovered {
+                worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: isBorderHighlighted ? 0.018 : 0.008,
+                                                 highlighted: isBorderHighlighted)
+            }
                 enc.endEncoding()
 
                 if !viewDirectDS, let srcDS = viewDS {
@@ -1679,5 +1974,35 @@ final class PortalCompositor: @unchecked Sendable {
             }
             return totalDropped
         }
+    }
+}
+
+
+/// One Euro filter (Casiez et al.) for a 3D point: strong smoothing while the hand is slow (removes tracking
+/// jitter, which two-hand window gestures amplify into width and yaw wobble), little while it moves fast (no lag).
+struct OneEuroFilter3 {
+    var minCutoff: Float = 1.2     // Hz
+    var beta: Float = 0.8          // speed coefficient (1/m)
+    var dCutoff: Float = 1.0       // Hz
+    private var x: SIMD3<Float>?
+    private var dx = SIMD3<Float>.zero
+
+    private static func alpha(cutoff: Float, dt: Float) -> Float {
+        let tau = 1 / (2 * Float.pi * cutoff)
+        return 1 / (1 + tau / dt)
+    }
+
+    mutating func reset() { x = nil; dx = .zero }
+
+    mutating func filter(_ value: SIMD3<Float>, dt: Float) -> SIMD3<Float> {
+        guard let prev = x, dt > 0 else { x = value; dx = .zero; return value }
+        let rawDx = (value - prev) / dt
+        let ad = Self.alpha(cutoff: dCutoff, dt: dt)
+        dx = dx + (rawDx - dx) * ad
+        let cutoff = minCutoff + beta * simd_length(dx)
+        let a = Self.alpha(cutoff: cutoff, dt: dt)
+        let out = prev + (value - prev) * a
+        x = out
+        return out
     }
 }

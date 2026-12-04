@@ -22,6 +22,8 @@ public struct N64InputState: Sendable {
     public var buttons: UInt16 = 0
     public var stickX: Int8 = 0
     public var stickY: Int8 = 0
+    /// Host shortcut (not an N64 button): send Mario in the room back into the game.
+    public var returnMario: Bool = false
 
     public init(buttons: UInt16 = 0, stickX: Int8 = 0, stickY: Int8 = 0) {
         self.buttons = buttons
@@ -79,6 +81,7 @@ public final class InputManager: @unchecked Sendable {
 
     public func poll() -> N64InputState {
         var buttons: UInt16 = 0
+        var returnMario = false
         var sx: Float = 0
         var sy: Float = 0
 
@@ -105,6 +108,8 @@ public final class InputManager: @unchecked Sendable {
             if gp.leftTrigger.value > 0.3 || gp.leftShoulder.isPressed { buttons |= N64Button.z.rawValue }
             if gp.rightTrigger.value > 0.3 || gp.rightShoulder.isPressed { buttons |= N64Button.r.rawValue }
             if gp.buttonMenu.isPressed { buttons |= N64Button.start.rawValue }
+            // Y (Triangle on PS VR2 Sense) is unused by the N64 mapping: bring Mario back from the room.
+            returnMario = gp.buttonY.isPressed
             break
         }
 
@@ -137,10 +142,13 @@ public final class InputManager: @unchecked Sendable {
             if keys.contains(37) { buttons |= N64Button.z.rawValue }                      // L
             if keys.contains(36) || keys.contains(76) { buttons |= N64Button.start.rawValue } // Return / Enter
             if shift { buttons |= N64Button.r.rawValue }
+            if keys.contains(15) { returnMario = true }                                   // R: bring Mario back
         }
 
         let clampedX = Int8(max(-80, min(80, Int((sx * 80.0).rounded()))))
         let clampedY = Int8(max(-80, min(80, Int((sy * 80.0).rounded()))))
-        return N64InputState(buttons: buttons, stickX: clampedX, stickY: clampedY)
+        var state = N64InputState(buttons: buttons, stickX: clampedX, stickY: clampedY)
+        state.returnMario = returnMario
+        return state
     }
 }

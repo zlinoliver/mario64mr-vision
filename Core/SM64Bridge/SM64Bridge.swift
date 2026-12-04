@@ -38,6 +38,7 @@ public struct SM64BridgeTable: Sendable {
     public let sky: @convention(c) (UnsafeMutablePointer<Int32>?) -> Int32
     public let holdCamera: @convention(c) (Int32) -> Void
     public let carryMode: @convention(c) () -> Int32
+    public let menuActive: @convention(c) () -> Int32
     public let mario: @convention(c) (UnsafeMutablePointer<Float>?) -> Int32
     public let carry: @convention(c) (Int32, Float, Float, Float, Float, Float, Float) -> Int32
     public let roomFloor: @convention(c) (Float, Float, Float) -> Float
@@ -81,6 +82,7 @@ public enum SM64StaticBridgeLoader {
             sky: sm64unity_sky,
             holdCamera: sm64unity_hold_camera,
             carryMode: sm64unity_carry_mode,
+            menuActive: sm64unity_menu_active,
             mario: sm64unity_mario,
             carry: sm64unity_carry,
             roomFloor: sm64unity_room_floor,
@@ -245,6 +247,8 @@ public final class SM64Bridge: @unchecked Sendable {
     }
 
     public var carryMode: Int32 { table.carryMode() }
+    /// A pause/course menu, dialog or the options menu is open (the game wants raw stick and C input).
+    public var menuActive: Bool { table.menuActive() != 0 }
 
     @discardableResult
     public func carry(mode: Int32, pos: SIMD3<Float>, vel: SIMD3<Float> = .zero) -> Bool {

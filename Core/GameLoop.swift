@@ -255,6 +255,8 @@ public final class GameLoop: @unchecked Sendable {
     private var _execStats = CommandExecutionStats()
     /// Logic-thread-only cache of Mario's last known position while in game (`carryMode == 0`).
     private var lastInGameMarioPos: SIMD3<Float>?
+    private var lastReturnMarioPressed = false
+    private var roomCutsceneSince: Double?
 
     public var isMenuCursorActive: Bool {
         os_unfair_lock_lock(&commandLock)
@@ -631,11 +633,36 @@ public final class GameLoop: @unchecked Sendable {
                 ? (inputState.buttons | N64Button.a.rawValue)
                 : inputState.buttons
 
-            var stickX = inputState.stickX, stickY = inputState.stickY
-            if let m = stickMatrix, bridge.carryMode == 3 {
-                (stickX, stickY) = RoomStickMapping.apply(m, stickX: stickX, stickY: stickY)
+            // Fallback only (the Lakitu intro no longer starts while he is out): stuck in a cutscene for 1 s.
+            if let since = roomCutsceneSince, MachClock.nowSeconds() - since > 1.0, bridge.carryMode == 3 {
+                let pos = lastInGameMarioPos ?? .zero   // on the ground he was taken from (a cutscene action has no gravity)
+                _ = bridge.carry(mode: 0, pos: pos, vel: .zero)
+                incrementStat { $0.carry0 += 1 }
+                roomCutsceneSince = nil
+                NSLog("[carry] Cutscene/dialog started while Mario was in the room: sent him back into the game")
             }
-            let ok = bridge.tick(buttons: effectiveButtons, stickX: stickX, stickY: stickY)
+            // Y / Triangle: Mario running in the room jumps back into the game, where he was taken from.
+            if inputState.returnMario && !lastReturnMarioPressed && bridge.carryMode == 3 && !bridge.menuActive {
+                let pos = (lastInGameMarioPos ?? .zero) + SIMD3<Float>(0, 100, 0)
+                _ = bridge.carry(mode: 0, pos: pos, vel: .zero)
+                incrementStat { $0.carry0 += 1 }
+                NSLog("[carry] Return button: Mario back into the game at (%.0f, %.0f, %.0f)", pos.x, pos.y, pos.z)
+            }
+            lastReturnMarioPressed = inputState.returnMario
+            var stickX = inputState.stickX, stickY = inputState.stickY
+            var buttons = effectiveButtons
+            // Only while Mario actually runs in the room: a pause menu or dialog needs the raw stick (the remap
+            // made the pause menu cursor unmovable) and the C buttons.
+            if bridge.carryMode == 3 && !bridge.menuActive {
+                if let m = stickMatrix {
+                    (stickX, stickY) = RoomStickMapping.apply(m, stickX: stickX, stickY: stickY)
+                }
+                // The game camera is frozen while Mario is in the room, so the C buttons do nothing useful there;
+                // C-up even traps him in the first-person look (staring at the sky, stick no longer moves him).
+                let cMask = N64Button.cUp.rawValue | N64Button.cDown.rawValue | N64Button.cLeft.rawValue | N64Button.cRight.rawValue
+                buttons &= ~cMask
+            }
+            let ok = bridge.tick(buttons: buttons, stickX: stickX, stickY: stickY)
             if !ok || bridge.error != 0 {
                 if !loggedBridgeError {
                     loggedBridgeError = true
@@ -769,6 +796,15 @@ public final class GameLoop: @unchecked Sendable {
         let curCarryMode = bridge.carryMode
         if curCarryMode == 0 && mario.status >= 1 {
             lastInGameMarioPos = mPos
+        }
+        // A cutscene or dialog the game starts while Mario is out in the room (e.g. the Lakitu intro on the
+        // castle grounds) waits on the game camera, which is frozen while he is out: Mario froze, staring
+        // up, until sent back by hand. Note it; the next tick sends him back so the scene plays in the window.
+        // (Status 1 only: the pause menu also counts as "menu active" and must not send him back.)
+        if curCarryMode == 3 && mario.status == 1 {
+            if roomCutsceneSince == nil { roomCutsceneSince = MachClock.nowSeconds() }
+        } else {
+            roomCutsceneSince = nil
         }
 
         return FrameSnapshot(
