@@ -79,6 +79,8 @@ void sm64unity_hold_camera(int hold);
 int sm64unity_carry_mode(void);
 /* Vision Pro host query (tools/patch_visionos_bridge.py): 1 while a pause/course menu, dialog or options menu is open. */
 int sm64unity_menu_active(void);
+/* One of the game's own sound effects (tools/patch_visionos_bridge.py); numbers: SM64Effect in SM64Bridge.swift. */
+void sm64unity_play_effect(int effect);
 int sm64unity_mario(float *state);
 int sm64unity_carry(int mode, float x, float y, float z, float vx, float vy, float vz);
 float sm64unity_room_floor(float x, float y, float z);

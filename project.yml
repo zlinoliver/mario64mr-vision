@@ -87,3 +87,17 @@ targets:
               echo "warning: MARIO_EMBED_DATA=1 but ${SRC} does not exist"
             fi
           fi
+      - name: Copy local parkour models (assets/parkour/*.glb)
+        basedOnDependencyAnalysis: false
+        # The list file is a declared output, so changing only a model still signs the app again.
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/ParkourModels/models.txt
+        script: |
+          DST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/ParkourModels"
+          rm -rf "${DST}"
+          mkdir -p "${DST}"
+          for f in "${PROJECT_DIR}"/assets/parkour/*.glb; do
+            if [ -f "$f" ]; then cp -f "$f" "${DST}/"; fi
+          done
+          (cd "${DST}" && find . -name "*.glb" -exec shasum {} +) > "${TMPDIR:-/tmp}/parkour-models.$$"
+          mv -f "${TMPDIR:-/tmp}/parkour-models.$$" "${DST}/models.txt"

@@ -57,6 +57,8 @@ struct MacCLIOptions {
     var verifyLifecycle: Bool = false
     var verifyTitleDepth: Bool = false
     var verifyCartridge: Bool = false
+    var verifyGamepad: Bool = false
+    var verifyParkour: Bool = false
 
     static func parse(_ args: [String]) -> MacCLIOptions {
         var opts = MacCLIOptions()
@@ -89,6 +91,15 @@ struct MacCLIOptions {
                 i += 1
             } else if arg == "--verify-import" {
                 opts.verifyImport = true
+                i += 1
+            } else if arg == "--check-parkour-models", i + 1 < args.count {
+                exit(ParkourVerifier.checkModels(folder: URL(fileURLWithPath: args[i + 1]), expectTestSet: args.contains("--expect-test-set"),
+                                                dataURL: args.contains("--in-game") ? URL(fileURLWithPath: opts.dataPath) : nil))
+            } else if arg == "--verify-parkour" {
+                opts.verifyParkour = true
+                i += 1
+            } else if arg == "--verify-gamepad" {
+                opts.verifyGamepad = true
                 i += 1
             } else if arg == "--verify-cartridge" {
                 opts.verifyCartridge = true
@@ -448,6 +459,8 @@ enum MacHostMain {
             let code = ImportVerifier.run(baseZipURL: URL(fileURLWithPath: opts.dataPath))
             exit(code)
         }
+        if opts.verifyParkour { exit(ParkourVerifier.run(dataURL: URL(fileURLWithPath: opts.dataPath))) }
+        if opts.verifyGamepad { exit(GamepadVerifier.run()) }
         if opts.verifyCartridge {
             exit(CartridgeVerifier.run(dataURL: URL(fileURLWithPath: opts.dataPath)))
         }

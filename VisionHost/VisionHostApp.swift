@@ -1,7 +1,24 @@
 import CompositorServices
 import Foundation
+import GameController
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// Started from the Home View, the app's log goes nowhere a Mac can read later, so keep the last two sessions in
+/// Library/Caches/logs. Started by a console launch, stderr already leads to the Mac.
+enum SessionLog {
+    static func start() {
+        var out = stat(), null = stat()
+        guard fstat(STDERR_FILENO, &out) != 0 || (stat("/dev/null", &null) == 0 && out.st_rdev == null.st_rdev && out.st_ino == null.st_ino),
+              let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let dir = caches.appendingPathComponent("logs"), now = dir.appendingPathComponent("session.log"), old = dir.appendingPathComponent("previous.log")
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        _ = rename(now.path, old.path)
+        if freopen(now.path, "w", stderr) != nil { setvbuf(stderr, nil, _IOLBF, 0) }
+        if freopen(now.path, "a", stdout) != nil { setvbuf(stdout, nil, _IOLBF, 0) }
+    }
+}
 
 final class VisionGameSession: ObservableObject {
     @Published var errorMessage: String?
@@ -15,6 +32,22 @@ final class VisionGameSession: ObservableObject {
     @Published var foveationNotice: String?
     @Published var displayMode: PortalDisplayMode = .portal
 
+    @Published var controllerName: String?
+    @Published var parkourStatus = ""
+    @Published var parkourBuilding = false
+    @Published var swapAB = false {
+        didSet { if swapAB != oldValue { inputManager.swapAB = swapAB } }
+    }
+
+    /// The game window's picture: flat (default, easier on the stomach) or with depth.
+    @Published var window3D = UserDefaults.standard.bool(forKey: "MarioWindow3D") {
+        didSet {
+            guard window3D != oldValue else { return }
+            UserDefaults.standard.set(window3D, forKey: "MarioWindow3D")
+            compositor?.setWindow3D(window3D)
+        }
+    }
+
     let inputManager = InputManager()
     let audioOutput = AudioOutput()
     private(set) var optionsManager: SM64OptionsManager?
@@ -23,6 +56,12 @@ final class VisionGameSession: ObservableObject {
     private(set) var baseZipURL: URL?
     private var compositor: PortalCompositor?
     private var started = false
+
+    init() {
+        SessionLog.start()
+        swapAB = inputManager.swapAB
+        inputManager.onControllerChanged = { [weak self] name in self?.controllerName = name }
+    }
 
     func startIfNeeded() {
         guard !started else { return }
@@ -141,7 +180,18 @@ final class VisionGameSession: ObservableObject {
             return
         }
         self.compositor = comp
+        comp.onParkour = { [weak self] status, building, events in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // The running clock is on the panel in the room; here only follow the state.
+                if self.parkourBuilding != building || !events.isEmpty || !(status.first?.isNumber ?? false) {
+                    if self.parkourStatus != status { self.parkourStatus = status }
+                    self.parkourBuilding = building
+                }
+            }
+        }
         comp.setDisplayMode(displayMode)
+        comp.setWindow3D(window3D)
         // While the cartridge is closed the game stays paused; stretching it open resumes it.
         if !comp.holdsGamePaused { gameLoop.resume() }
         comp.start()
@@ -149,6 +199,8 @@ final class VisionGameSession: ObservableObject {
 
     func handleImmersiveDismissed() {
         compositor = nil
+        parkourBuilding = false
+        parkourStatus = ""
         gameLoop?.enqueueInteractionReset(reason: "immersive_dismissed")
         gameLoop?.pause()
         isImmersiveOpen = false
@@ -179,6 +231,8 @@ final class VisionGameSession: ObservableObject {
             break
         }
     }
+
+    func parkour(_ a: PortalCompositor.ParkourAction) { compositor?.perform(a) }
 
     func toggleDisplayMode() {
         let next: PortalDisplayMode = (displayMode == .portal) ? .diorama : .portal
@@ -265,9 +319,48 @@ struct VisionLauncherView: View {
                     }
                     .buttonStyle(.bordered)
                 }
+
+                if session.displayMode == .portal {
+                    Toggle("3D Window", isOn: $session.window3D)
+                        .font(.caption)
+                        .fixedSize()
+                }
+
+                if session.isImmersiveOpen && session.displayMode == .portal {
+                    VStack(spacing: 8) {
+                        Text(session.parkourStatus.isEmpty ? "Room Parkour" : "Room Parkour: \(session.parkourStatus)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            Button(session.parkourBuilding ? "Done" : "Build") { session.parkour(.toggleBuilding) }
+                            Menu("Game levels") {
+                                ForEach(ParkourLevel.all, id: \.id) { level in
+                                    Button("\(level.id). \(level.name)  (\(String(format: "%.1f x %.1f m", level.size.x, level.size.y)))") { session.parkour(.level(level.id)) }
+                                }
+                            }
+                            Button("Clear", role: .destructive) { session.parkour(.clear) }
+                        }
+                        .buttonStyle(.bordered)
+                        Button("Restart") { session.parkour(.restart) }
+                            .buttonStyle(.bordered)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Label(session.controllerName ?? "No controller connected", systemImage: "gamecontroller")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Toggle("Swap A/B", isOn: $session.swapAB)
+                        .font(.caption)
+                        .fixedSize()
+                }
             }
         }
         .padding(24)
+        // visionOS turns a gamepad's buttons into pinches on whatever the user looks at unless a view claims
+        // them; without this the sticks and A of an Xbox / DualSense / Switch controller never reach the game.
+        .handlesGameControllerEvents(matching: .gamepad)
         .fileImporter(
             isPresented: $session.showFileImporter,
             allowedContentTypes: [.zip],
@@ -313,7 +406,7 @@ struct VisionHostApp: App {
         WindowGroup {
             VisionLauncherView(session: session)
         }
-        .defaultSize(width: 440, height: 300)
+        .defaultSize(width: 480, height: 540)
 
         ImmersiveSpace(id: "MarioPortal") {
             CompositorLayer(configuration: PortalLayerConfiguration(optionsManager: session.optionsManager)) { layerRenderer in

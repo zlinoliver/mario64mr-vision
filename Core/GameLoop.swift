@@ -246,6 +246,8 @@ public final class GameLoop: @unchecked Sendable {
     private var menuPinchAButton: Bool = false
     /// Stick remap used only while Mario is in the room (`carryMode == 3`), see `RoomStickMapping`.
     private var roomStickMatrix: RoomStickMapping.Matrix?
+    private var roomInputFrozen = false
+    private var _currentButtons: UInt16 = 0
     private var _appliedCursorEnabled: Bool = false
     private var transitionEpoch: UInt64 = 0
     private var latestCarryHold: (mode: Int32, pos: SIMD3<Float>, epoch: UInt64)?
@@ -440,6 +442,45 @@ public final class GameLoop: @unchecked Sendable {
         }
     }
 
+    /// Throws Mario, running in the room, `height` game units up (parkour bounce pads), keeping his run.
+    /// Going through "held" makes the game start a fall with the given velocity (sm64unity_carry).
+    public func launchMarioInRoom(heightUnits height: Float) {
+        enqueue { bridge in
+            guard bridge.carryMode == 3 else { return }
+            let s = bridge.readMarioState().state
+            let pos = SIMD3<Float>(s[0], s[1], s[2])
+            // Free fall loses 4 units/tick per tick: v = sqrt(2 * 4 * h).
+            let up = min(140, (8 * max(0, height)).squareRoot())
+            _ = bridge.carry(mode: 2, pos: pos, vel: .zero)
+            if !bridge.carry(mode: 3, pos: pos, vel: SIMD3(s[3], up, s[5])) {
+                NSLog("[parkour] bounce: no room floor under Mario")
+            }
+        }
+    }
+
+    /// Moves Mario, running in the room, to another place there (parkour pipes).
+    public func moveMarioInRoom(to pos: SIMD3<Float>) {
+        enqueue { bridge in
+            guard bridge.carryMode == 3 else { return }
+            _ = bridge.carry(mode: 2, pos: pos, vel: .zero)
+            if !bridge.carry(mode: 3, pos: pos, vel: .zero) { NSLog("[parkour] pipe: no room floor at the other end") }
+        }
+    }
+
+    /// While set, the controller does nothing as long as Mario is in the room.
+    public func setRoomInputFrozen(_ frozen: Bool) {
+        os_unfair_lock_lock(&commandLock)
+        roomInputFrozen = frozen
+        os_unfair_lock_unlock(&commandLock)
+    }
+
+    /// N64 buttons of the latest tick.
+    public var currentButtons: UInt16 {
+        os_unfair_lock_lock(&commandLock)
+        defer { os_unfair_lock_unlock(&commandLock) }
+        return _currentButtons
+    }
+
     /// Sets (or clears) the stick remap applied while Mario runs in the real room.
     public func setRoomStickMatrix(_ m: RoomStickMapping.Matrix?) {
         os_unfair_lock_lock(&commandLock)
@@ -627,6 +668,8 @@ public final class GameLoop: @unchecked Sendable {
             os_unfair_lock_lock(&commandLock)
             let pinchA = menuPinchAButton
             let stickMatrix = roomStickMatrix
+            let frozen = roomInputFrozen
+            _currentButtons = inputState.buttons
             os_unfair_lock_unlock(&commandLock)
             let currentStage = bridge.stage
             let effectiveButtons: UInt16 = (pinchA && (currentStage == 1 || currentStage == 2))
@@ -661,6 +704,7 @@ public final class GameLoop: @unchecked Sendable {
                 // C-up even traps him in the first-person look (staring at the sky, stick no longer moves him).
                 let cMask = N64Button.cUp.rawValue | N64Button.cDown.rawValue | N64Button.cLeft.rawValue | N64Button.cRight.rawValue
                 buttons &= ~cMask
+                if frozen { (buttons, stickX, stickY) = (0, 0, 0) }
             }
             let ok = bridge.tick(buttons: buttons, stickX: stickX, stickY: stickY)
             if !ok || bridge.error != 0 {

@@ -16,6 +16,10 @@ public struct TrackedHandState: Sendable {
     public var palmCenter: SIMD3<Float> = .zero
     public var palmPerimeter: [SIMD3<Float>] = []
     public var originFromHand: simd_float4x4 = matrix_identity_float4x4
+    /// Fingertips hidden (seen from behind, e.g. reaching down to the floor): the pinch point is carried along
+    /// with the hand from where it last was relative to it.
+    public var isEstimated: Bool = false
+    var pinchInHand = SIMD4<Float>(0, 0, 0, 1)
 
     public init() {}
 }
@@ -96,9 +100,27 @@ public final class HandTracker: @unchecked Sendable {
         let thumbJoint = skeleton.joint(.thumbTip)
         let indexJoint = skeleton.joint(.indexFingerTip)
         let wristJoint = skeleton.joint(.wrist)
-        guard thumbJoint.isTracked && indexJoint.isTracked else { return nil }
-
         let originFromAnchor = anchor.originFromAnchorTransform
+        guard thumbJoint.isTracked && indexJoint.isTracked else {
+            // Returning nil here kept the old position: a held piece froze in the air while the hand went on.
+            guard previous.isTracked else { return nil }
+            var hand = previous
+            hand.isEstimated = true
+            let p = originFromAnchor * previous.pinchInHand
+            let moved = SIMD3<Float>(p.x, p.y, p.z) - previous.pinchPosition
+            hand.pinchPosition += moved
+            hand.thumbTip += moved
+            hand.indexTip += moved
+            let w = originFromAnchor * wristJoint.anchorFromJointTransform.columns.3
+            hand.wristPosition = SIMD3<Float>(w.x, w.y, w.z)
+            hand.originFromHand = originFromAnchor
+            if let palm = PalmMeshBuilder.extractWorldVertices(from: anchor) {
+                hand.palmCenter = palm.center
+                hand.palmPerimeter = palm.perimeter
+            }
+            return hand
+        }
+
         let thumbWorld4 = originFromAnchor * thumbJoint.anchorFromJointTransform.columns.3
         let indexWorld4 = originFromAnchor * indexJoint.anchorFromJointTransform.columns.3
         let wristWorld4 = originFromAnchor * wristJoint.anchorFromJointTransform.columns.3
@@ -117,6 +139,8 @@ public final class HandTracker: @unchecked Sendable {
         hand.wristPosition = wristPos
         hand.pinchPosition = pinchMid
         hand.originFromHand = originFromAnchor
+        hand.isEstimated = false
+        hand.pinchInHand = originFromAnchor.inverse * SIMD4<Float>(pinchMid, 1)
         if let palm = PalmMeshBuilder.extractWorldVertices(from: anchor) {
             hand.palmCenter = palm.center
             hand.palmPerimeter = palm.perimeter

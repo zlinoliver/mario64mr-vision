@@ -141,6 +141,40 @@ final class PortalCompositor: @unchecked Sendable {
     private let cartridge = CartridgeController(skip: PortalRuntimeFlags.skipCartridge)
     private var cartridgeRenderer: CartridgeRenderer?
     private var cartridgeHoldsGame = false
+    // Living-room parkour: pieces the user builds in the room for Mario to run on.
+    enum ParkourAction { case toggleBuilding, clear, level(Int), restart }
+    private let parkour = ParkourController()
+    private var parkourRenderer: ParkourRenderer?
+    private var parkourActions: [ParkourAction] = []      // modeLock
+    private var parkourSnapshot: FrameSnapshot?
+    private var parkourStatus = ""
+    private var parkourNotice: (text: String, until: Double)?
+    private var parkourPanel: simd_float4x4?
+    private var parkourMarioDraw: simd_float4x4?      // going through a pipe
+    private var parkourMarioFeet: SIMD3<Float>?      // only while he runs in the room
+    /// Mario on his way to the start of a level: held there until the game has the level's collision.
+    private final class StartPlacement: @unchecked Sendable {
+        let at: SIMD3<Float>, since: Double
+        private var lock = os_unfair_lock_s(), _meshReady = false
+        init(at: SIMD3<Float>, since: Double) { self.at = at; self.since = since }
+        var meshReady: Bool {
+            get { os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }; return _meshReady }
+            set { os_unfair_lock_lock(&lock); _meshReady = newValue; os_unfair_lock_unlock(&lock) }
+        }
+    }
+    private var startPlacement: StartPlacement?
+    private var wantsMarioOnStart = false
+    private var levelMap: FloorMap?
+    private static let bestTimesKey = "MarioLevelBest2"      // count up when the levels change: old times do not compare
+    private var parkourGripFrames = (total: 0, hidden: 0)
+    /// Called on the render thread.
+    var onParkour: ((_ status: String, _ building: Bool, _ events: [ParkourEvent]) -> Void)?
+
+    func perform(_ a: ParkourAction) {
+        os_unfair_lock_lock(&modeLock)
+        parkourActions.append(a)
+        os_unfair_lock_unlock(&modeLock)
+    }
     private var cartridgePlacementStart: Double?
     /// True while the cartridge is closed: the host should not resume the game when attaching.
     var holdsGamePaused: Bool { cartridge.phase != .open }
@@ -220,6 +254,16 @@ final class PortalCompositor: @unchecked Sendable {
         return m
     }
 
+    /// Off (default): the game is a flat picture on the window. On: the window looks into a 3D world.
+    private var _window3D = false
+    private var flatWindow = true      // this frame's value (render thread)
+    func setWindow3D(_ on: Bool) {
+        os_unfair_lock_lock(&modeLock)
+        _window3D = on
+        os_unfair_lock_unlock(&modeLock)
+        NSLog("[cp] Window picture -> %@", on ? "3D" : "flat")
+    }
+
     func setDisplayMode(_ mode: PortalDisplayMode) {
         let target: PortalDisplayMode = PortalRuntimeFlags.disableDiorama ? .portal : mode
         os_unfair_lock_lock(&modeLock)
@@ -284,6 +328,7 @@ final class PortalCompositor: @unchecked Sendable {
         self.snapshotRenderer = snap
         self.worldRenderer = world
         self.cartridgeRenderer = CartridgeRenderer(device: dev, baseZipURL: baseZipURL)
+        self.parkourRenderer = ParkourRenderer(device: dev)
 
         let dcDS = MTLDepthStencilDescriptor()
         dcDS.depthCompareFunction = .always
@@ -774,14 +819,15 @@ final class PortalCompositor: @unchecked Sendable {
         now: Double
     ) {
         let headPos = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
-        let marioInRoom = (snapshot.carryMode >= 2)
+        let marioInRoom = (snapshot.carryMode >= 2) || startPlacement != nil
+        let scale = levelScale ?? mapping.metersPerGameUnit
         let initWin = initialWindowTransform ?? windowTransform
         var forceResubmit = false
 
         // B2 & Fix #5: Initialize room origin from INITIAL window placement; update floor/scale only while Mario is in game
         if !roomSpace.isInitialized {
             let floorY = roomMeshManager.detectedFloorY ?? (headPos.y - 1.4)
-            roomSpace.initialize(fromInitialWindow: initWin, floorY: floorY, metersPerGameUnit: mapping.metersPerGameUnit)
+            roomSpace.initialize(fromInitialWindow: initWin, floorY: floorY, metersPerGameUnit: scale)
             forceResubmit = true
             NSLog("[room] Initialized room space: floorY=%.2f m, s_room=%.6f m/unit, coverage=±%.2f m",
                   floorY, roomSpace.metersPerGameUnit, roomSpace.coverageHalfExtentMeters)
@@ -789,13 +835,13 @@ final class PortalCompositor: @unchecked Sendable {
             if let floorY = roomMeshManager.detectedFloorY,
                abs(floorY - roomSpace.hostFromRoomMeters.columns.3.y) > 0.05 {
                 // Re-init using initialWindowTransform (Fix #5), not current dragged window, and force resubmit
-                roomSpace.initialize(fromInitialWindow: initWin, floorY: floorY, metersPerGameUnit: mapping.metersPerGameUnit)
+                roomSpace.initialize(fromInitialWindow: initWin, floorY: floorY, metersPerGameUnit: scale)
                 forceResubmit = true
                 NSLog("[room] Updated room floorY=%.2f m (origin kept at initial window); forcing mesh resubmit", floorY)
             } else {
                 let prevS = max(1e-6, roomSpace.metersPerGameUnit)
-                if abs(mapping.metersPerGameUnit - prevS) / prevS > 0.01 {
-                    roomSpace.metersPerGameUnit = mapping.metersPerGameUnit
+                if abs(scale - prevS) / prevS > 0.01 {
+                    roomSpace.metersPerGameUnit = scale
                     forceResubmit = true
                     // s_room now follows the camera->Mario depth, so log only larger moves.
                     if abs(roomSpace.metersPerGameUnit - lastLoggedRoomScale) / max(1e-6, lastLoggedRoomScale) > 0.10 {
@@ -853,7 +899,7 @@ final class PortalCompositor: @unchecked Sendable {
             palmPerimeter: hands.right.palmPerimeter
         )
 
-        let output = carryController.step(input: CarryInput(
+        var carryInput = CarryInput(
             windowTransform: windowTransform,
             windowWidth: windowWidth,
             windowHeight: windowHeight,
@@ -866,7 +912,9 @@ final class PortalCompositor: @unchecked Sendable {
             roomAvailable: roomMeshManager.isAvailable,
             now: now,
             headPosition: SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
-        ))
+        )
+        carryInput.roomScale = levelScale
+        let output = carryController.step(input: carryInput)
 
         logGrabAttempts(hands: [(true, leftInput), (false, rightInput)], snapshot: snapshot,
                         headPos: SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z),
@@ -918,7 +966,7 @@ final class PortalCompositor: @unchecked Sendable {
             // eye->hand ray so the cursor sits where the finger appears to be from the user's view.
             guard local.z >= -0.60 && local.z <= 0.30 else { continue }
             var px = local.x, py = local.y
-            if snapshot.stage == 1 && virtualEyeDistance > local.z + 0.02 {
+            if snapshot.stage == 1 && !flatWindow && virtualEyeDistance > local.z + 0.02 {
                 // Title face: a 3D object the game picks from ITS camera, which sits at window-local
                 // (0, 0, d). Project the fingertip from there, so the point the finger touches on the
                 // face is the point the game grabs (projecting along the user's eye ray, 1.2 m away,
@@ -927,7 +975,7 @@ final class PortalCompositor: @unchecked Sendable {
                 px = local.x * k
                 py = local.y * k
             } else {
-                // File select: a flat menu on the window plane, so map along the user's view ray.
+                // File select (and everything on a flat window): on the window plane, so map along the user's view ray.
                 let dz = local.z - headLocal.z
                 if headLocal.z > 0.05 && abs(dz) > 1e-4 {
                     let t = -headLocal.z / dz
@@ -1128,13 +1176,24 @@ final class PortalCompositor: @unchecked Sendable {
             NSLog("[cp] Placed portal window at (%.2f, %.2f, %.2f), size %.2fx%.2f m (head y=%.2f, anchor=%d)",
                   c.x, c.y, c.z, windowWidth, windowHeight, originFromDevice.columns.3.y, deviceAnchor != nil ? 1 : 0)
         }
-        let hands = handTracker.snapshot(at: presentationTime)
+        var hands = handTracker.snapshot(at: presentationTime)
         let cartridgeOpening = cartridge.phase == .opening
+        if !cartridgeOpening && displayMode == .portal {
+            updateParkour(headPose: originFromDevice, hands: &hands)
+        }
         if !cartridgeOpening {
             updateHandGestures(headPose: originFromDevice, hands: hands)
         }
         let windowTransform = hostFromWindow!
-        updateHeadTraversal(headPose: originFromDevice, windowTransform: windowTransform)
+        os_unfair_lock_lock(&modeLock)
+        flatWindow = !_window3D
+        os_unfair_lock_unlock(&modeLock)
+        if flatWindow {
+            isHeadInsideWindow = false     // nothing behind a flat picture to step into
+            prevHeadLocalZ = nil
+        } else {
+            updateHeadTraversal(headPose: originFromDevice, windowTransform: windowTransform)
+        }
 
         let now = MachClock.nowSeconds()
         let rawLead = max(0.0, presentationTime - now)
@@ -1175,6 +1234,7 @@ final class PortalCompositor: @unchecked Sendable {
             : (presentationTime - adaptiveDelay)
         let snapshot = gameLoop.ringBuffer.select(for: sampleTime)
 
+        parkourSnapshot = snapshot
         if let snap = snapshot {
             if snap.sequence == lastGameSequence {
                 windowRepeatedGameFrames += 1
@@ -1305,7 +1365,8 @@ final class PortalCompositor: @unchecked Sendable {
 
                 let headPos4 = originFromDevice.columns.3
                 let headInWindow4 = windowTransform.inverse * headPos4
-                let eyeInGameView = SIMD3<Float>(
+                // Flat picture: sprites face the game's camera (the origin of its view), not the user.
+                let eyeInGameView = flatWindow ? SIMD3<Float>.zero : SIMD3<Float>(
                     headInWindow4.x / mapping.metersPerGameUnit,
                     headInWindow4.y / mapping.metersPerGameUnit,
                     (headInWindow4.z - mapping.virtualEyeDistance) / mapping.metersPerGameUnit
@@ -1380,6 +1441,195 @@ final class PortalCompositor: @unchecked Sendable {
             windowRepeatedGameFrames = 0
             windowSkippedGameFrames = 0
             windowDroppedBatches = 0
+        }
+    }
+
+    /// One line per piece put down: where, how high above the surface, and how often the fingertips were hidden.
+    private func logParkourGrip(before: Int?, hands: HandTrackingSnapshot) {
+        if let id = parkour.heldID {
+            if id != before { parkourGripFrames = (0, 0) }
+            parkourGripFrames.total += 1
+            let h = parkour.heldByLeft ? hands.left : hands.right
+            if !h.isTracked || h.isEstimated { parkourGripFrames.hidden += 1 }
+        } else if let id = before {
+            let n = parkourGripFrames
+            if let p = parkour.pieces.first(where: { $0.id == id }) {
+                NSLog("[parkour] put down %@ at (%.2f, %.2f, %.2f), let go at y=%.2f, %@; fingertips hidden %d of %d frames",
+                      String(describing: p.kind), p.position.x, p.position.y, p.position.z, parkour.lastReleaseY,
+                      parkour.lastReleaseSettled ? "settled" : "floating", n.hidden, n.total)
+            } else {
+                NSLog("[parkour] removed a piece on the tray; fingertips hidden %d of %d frames", n.hidden, n.total)
+            }
+        }
+    }
+
+    /// Puts a level on the best free floor near the user and Mario on its start.
+    private func loadLevel(_ id: Int, headPose: simd_float4x4, now: Double) {
+        guard let level = ParkourLevel.all.first(where: { $0.id == id }) else { return }
+        let head = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
+        guard let map = FloorMap(walkable: roomMeshManager.walkableTriangles, sides: roomMeshManager.sideTriangles, around: head, floorY: roomMeshManager.detectedFloorY),
+              let spot = map.place(level) else {
+            parkourNotice = ("No free floor found: look around", now + 4)
+            NSLog("[parkour] level %d: no floor found", id)
+            return
+        }
+        let best = (UserDefaults.standard.dictionary(forKey: Self.bestTimesKey) as? [String: Double])?[String(id)]
+        parkour.load(level, at: SIMD3(spot.centre.x, map.floorY + 0.002, spot.centre.y), yaw: spot.yaw, best: best)
+        parkour.levelFits = spot.fits
+        wantsMarioOnStart = true
+        NSLog("[parkour] level %d (%@) at (%.2f, %.2f, %.2f), yaw %.0f, %.0f%% free under its pieces, %.0f%% of the outline, found in %.0f ms", id, level.name,
+              spot.centre.x, map.floorY, spot.centre.y, spot.yaw * 180 / .pi, spot.pieces * 100, spot.outline * 100, (MachClock.nowSeconds() - now) * 1000)
+    }
+
+    private func levelFit(head: SIMD3<Float>) -> Bool {
+        // One map per drag: building it is too much work for every frame.
+        if levelMap == nil {
+            levelMap = FloorMap(walkable: roomMeshManager.walkableTriangles, sides: roomMeshManager.sideTriangles, around: head, floorY: roomMeshManager.detectedFloorY)
+        }
+        guard let level = parkour.level, let map = levelMap else { return false }
+        return map.fit(level, centre: SIMD2(parkour.levelPosition.x, parkour.levelPosition.z), yaw: parkour.levelYaw).fits
+    }
+
+    private var levelScale: Float? { parkour.usesLevelScale ? ParkourLevel.metersPerGameUnit : nil }
+
+    /// Takes Mario (from the game or from elsewhere in the room) to the level's start at the level's scale. He is
+    /// held there until the new collision is in the game, then let go.
+    private func stepMarioToStart(now: Double) {
+        guard let snap = parkourSnapshot, roomSpace.isInitialized, carryController.grabbingLeft == nil else {
+            startPlacement = nil
+            return
+        }
+        if wantsMarioOnStart, !parkour.isDraggingLevel {
+            wantsMarioOnStart = false
+            guard let start = parkour.startPosition, snap.stage == 3, snap.marioStatus == 2 || snap.carryMode >= 2 else {
+                NSLog("[parkour] Mario is not free (stage=%d status=%d): the level waits for him", snap.stage, snap.marioStatus)
+                parkourNotice = ("Bring Mario to the start", now + 4)
+                return
+            }
+            if let levelScale { roomSpace.metersPerGameUnit = levelScale }      // a course of one's own: as he is
+            let p = StartPlacement(at: roomSpace.hostToRoomUnits(start + SIMD3(0, 0.01, 0)), since: now)
+            startPlacement = p
+            gameLoop.enqueue { bridge in _ = bridge.carry(mode: 2, pos: p.at, vel: .zero) }
+            roomMeshManager.setExtraTriangles(parkour.takeSolidTriangles()) { p.meshReady = true }
+        } else if let p = startPlacement, snap.carryMode == 2, p.meshReady || now - p.since > 2 {
+            startPlacement = nil
+            gameLoop.enqueue { bridge in
+                guard bridge.carryMode == 2 else { return }
+                if !bridge.carry(mode: 3, pos: p.at, vel: .zero) { NSLog("[parkour] no room floor at the level's start") }
+            }
+        } else if let p = startPlacement, now - p.since > 3 {
+            startPlacement = nil
+        }
+    }
+
+    /// Runs launcher actions, editing and the run itself. Hands the editor is using lose their pinch for
+    /// everything else this frame (no window drag, no grabbing Mario).
+    private func updateParkour(headPose: simd_float4x4, hands: inout HandTrackingSnapshot) {
+        let now = MachClock.nowSeconds()
+        let head = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
+        os_unfair_lock_lock(&modeLock)
+        let actions = parkourActions
+        parkourActions.removeAll()
+        os_unfair_lock_unlock(&modeLock)
+        for a in actions {
+            switch a {
+            case .toggleBuilding: parkour.setBuilding(!parkour.isBuilding, headPose: headPose)
+            case .clear: parkour.clear()
+            case .level(let id): loadLevel(id, headPose: headPose, now: now)
+            case .restart:
+                parkour.restart()
+                wantsMarioOnStart = parkour.startPosition != nil
+                NSLog("[parkour] restart")
+            }
+        }
+        parkourMarioFeet = nil
+        parkourMarioDraw = nil
+        guard parkour.isBuilding || !parkour.pieces.isEmpty || parkour.solidsChanged || parkourNotice != nil || !actions.isEmpty else { return }
+
+        var mario: ParkourMario?, marioCenter: SIMD3<Float>?
+        if let snap = parkourSnapshot, snap.carryMode == 3, roomSpace.isInitialized {
+            let feet = roomSpace.roomUnitsToHost(snap.marioPosition)
+            var m = ParkourMario(feet: feet, isFalling: snap.marioVelocity.y <= 0)
+            m.isInAir = abs(snap.marioVelocity.y) > 0.5
+            m.height = 160 * roomSpace.metersPerGameUnit
+            let yaw = snap.marioFaceYaw * .pi / 32768
+            let f = roomSpace.hostFromRoomMeters * SIMD4<Float>(sin(yaw), 0, cos(yaw), 0)
+            m.facing = SIMD3(f.x, f.y, f.z)
+            let buttons = gameLoop.currentButtons
+            m.attack = buttons & N64Button.b.rawValue != 0
+            m.crouch = buttons & N64Button.z.rawValue != 0
+            mario = m
+            parkourMarioFeet = feet
+            marioCenter = feet + SIMD3(0, 80 * roomSpace.metersPerGameUnit, 0)
+        }
+        func hand(_ h: TrackedHandState) -> ParkourHand {
+            // Reaching down, the hand's axis is almost vertical and its heading is noise: leave the turn alone.
+            let x = h.originFromHand.columns.0
+            var out = ParkourHand(isPinching: h.isTracked && h.isPinching, position: h.pinchPosition,
+                               yaw: x.x * x.x + x.z * x.z > 0.36 ? atan2(x.x, x.z) : nil, isTracked: h.isTracked)
+            if let w = hostFromWindow { out.canReachFar = !isNearWindowBorder(worldPoint: h.pinchPosition, windowTransform: w) }
+            return out
+        }
+        // Mario already in a hand, or a window drag under way: not for the editor.
+        let busy = parkour.heldID == nil && (carryController.grabbingLeft != nil || isBorderHighlighted)
+        let heldBefore = parkour.heldID
+        let r = parkour.step(left: busy ? ParkourHand() : hand(hands.left), right: busy ? ParkourHand() : hand(hands.right),
+                             mario: mario, marioCenter: marioCenter, room: { self.roomMeshManager.walkableTriangles }, floorY: roomMeshManager.detectedFloorY, head: head, now: now)
+        logParkourGrip(before: heldBefore, hands: hands)
+        gameLoop.setRoomInputFrozen(parkour.isTravelling)
+        parkourMarioDraw = mario.flatMap { parkour.marioDrawTransform(feet: $0.feet, now: now) }
+        if r.usesLeft { hands.left.isPinching = false }
+        if r.usesRight { hands.right.isPinching = false }
+        if parkour.isDraggingLevel { parkour.levelFits = levelFit(head: head) }
+        stepMarioToStart(now: now)
+        if parkour.solidsChanged { roomMeshManager.setExtraTriangles(parkour.takeSolidTriangles()) }
+        for e in r.events {
+            NSLog("[parkour] %@", String(describing: e))
+            if let sound = e.sound { gameLoop.enqueue { $0.play(sound) } }
+            switch e {
+            case .bounce(let h): gameLoop.launchMarioInRoom(heightUnits: h / max(1e-6, roomSpace.metersPerGameUnit))
+            case .pipeTravel(let to): gameLoop.moveMarioInRoom(to: roomSpace.hostToRoomUnits(to + SIMD3(0, 0.003, 0)))
+            case .crystalsMissing(let n): parkourNotice = ("\(n) crystal\(n == 1 ? "" : "s") left", now + 2)
+            case .levelPlaced:
+                parkour.levelFits = levelFit(head: head)
+                levelMap = nil
+                wantsMarioOnStart = true
+            case .finished(let t, true):
+                if let id = parkour.level?.id {
+                    var best = UserDefaults.standard.dictionary(forKey: Self.bestTimesKey) as? [String: Double] ?? [:]
+                    best[String(id)] = t
+                    UserDefaults.standard.set(best, forKey: Self.bestTimesKey)
+                }
+            case .runCancelled: parkourNotice = ("Run cancelled", now + 2)
+            default: break
+            }
+        }
+
+        if let n = parkourNotice, n.until < now { parkourNotice = nil }
+        let status = parkourNotice?.text ?? parkour.statusLine(now: now)
+        if status != parkourStatus || !r.events.isEmpty || !actions.isEmpty {
+            parkourStatus = status
+            parkourRenderer?.setText(status)
+            onParkour?(status, parkour.isBuilding, r.events)
+        }
+        // Timer panel: over the tray while building, otherwise over Mario (or the start flag), facing the user.
+        var at: SIMD3<Float>?
+        if parkour.isBuilding {
+            let t = parkour.trayTransform.columns.3
+            at = SIMD3(t.x, t.y + 0.15, t.z)
+        } else if let m = mario {
+            at = m.feet + SIMD3(0, 0.36, 0)      // above the guide arrow
+        } else if let s = parkour.pieces.first(where: { $0.kind == .start }) {
+            at = s.position + SIMD3(0, 0.28, 0)
+        }
+        if let at {
+            var target = makeYawFacingTransform(center: at, targetPos: head)
+            if let old = parkourPanel, simd_distance(old.columns.3, target.columns.3) < 0.5 {
+                target.columns.3 = old.columns.3 + (target.columns.3 - old.columns.3) * 0.15   // glide with Mario
+            }
+            parkourPanel = target
+        } else {
+            parkourPanel = nil
         }
     }
 
@@ -1604,16 +1854,14 @@ final class PortalCompositor: @unchecked Sendable {
             let eye0Proj = drawable.computeProjection(viewIndex: 0)
             let eye1Proj = drawable.computeProjection(viewIndex: 1)
 
-            var skyView0 = eye0View * mapping.hostFromGameWorld
-            skyView0.columns.3 = SIMD4<Float>(0, 0, 0, 1)
-            var skyView1 = eye1View * mapping.hostFromGameWorld
-            skyView1.columns.3 = SIMD4<Float>(0, 0, 0, 1)
+            let eye0 = SM64WorldMath.eyeMatrices(proj: eye0Proj, view: eye0View, hostFromWindow: windowTransform, mapping: mapping, flat: flatWindow)
+            let eye1 = SM64WorldMath.eyeMatrices(proj: eye1Proj, view: eye1View, hostFromWindow: windowTransform, mapping: mapping, flat: flatWindow)
 
             let renderMarioInRoom = (snapshot.carryMode >= 2 && roomSpace.isInitialized)
-            let roomFromUnits = roomSpace.hostFromRoomUnits
+            let roomFromUnits = (parkourMarioDraw ?? matrix_identity_float4x4) * roomSpace.hostFromRoomUnits
             var params = WorldSpaceRenderer.ViewParams(
-                worldToClip0: eye0Proj * eye0View * mapping.hostFromGameWorld,
-                worldToClip1: eye1Proj * eye1View * mapping.hostFromGameWorld,
+                worldToClip0: eye0.world,
+                worldToClip1: eye1.world,
                 windowToClip0: eye0Proj * eye0View * windowTransform,
                 windowToClip1: eye1Proj * eye1View * windowTransform,
                 windowFromGameWorld: mapping.windowFromGameWorld,
@@ -1634,9 +1882,18 @@ final class PortalCompositor: @unchecked Sendable {
             // Clip at the game camera's near plane (100 units in front of it), not at the window plane:
             // the ground between them pokes out of the window instead of leaving a hole at its lower edge.
             params.frontClipZ = max(0, mapping.virtualEyeDistance - 100 * mapping.metersPerGameUnit)
+            params.flat = flatWindow
 
             if activeDS != nil {
                 worldRenderer.encodePortalStencilMask(encoder: enc, params: params)
+            }
+            let drawParkour = { [self] in
+                if displayMode == .portal {
+                    parkourRenderer?.encode(encoder: enc, course: parkour, panel: parkourPanel, guideFrom: parkourMarioFeet, now: MachClock.nowSeconds(),
+                                            target: .init(viewProj0: eye0Proj * eye0View, viewProj1: eye1Proj * eye1View, ampCount: 2,
+                                                          colorFormat: params.colorFormat, depthFormat: params.depthFormat,
+                                                          stencilFormat: params.stencilFormat))
+                }
             }
             let res = worldRenderer.encodeWorldAndHUD(
                 encoder: enc,
@@ -1645,9 +1902,10 @@ final class PortalCompositor: @unchecked Sendable {
                 textureStore: gameLoop.textureStore,
                 slot: slot,
                 params: params,
-                skyViewProj0: eye0Proj * skyView0,
-                skyViewProj1: eye1Proj * skyView1,
-                drawHUD: true
+                skyViewProj0: eye0.sky,
+                skyViewProj1: eye1.sky,
+                drawHUD: true,
+                beforeRoomMario: drawParkour
             )
             if isBorderHighlighted || isBorderHovered {
                 worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: isBorderHighlighted ? 0.018 : 0.008,
@@ -1704,13 +1962,12 @@ final class PortalCompositor: @unchecked Sendable {
 
                 let eyeView = (originFromDevice * view.transform).inverse
                 let eyeProj = drawable.computeProjection(viewIndex: idx)
-                var skyView = eyeView * mapping.hostFromGameWorld
-                skyView.columns.3 = SIMD4<Float>(0, 0, 0, 1)
+                let eye = SM64WorldMath.eyeMatrices(proj: eyeProj, view: eyeView, hostFromWindow: windowTransform, mapping: mapping, flat: flatWindow)
 
                 let renderMarioInRoom = (snapshot.carryMode >= 2 && roomSpace.isInitialized)
-                let roomFromUnits = roomSpace.hostFromRoomUnits
+                let roomFromUnits = (parkourMarioDraw ?? matrix_identity_float4x4) * roomSpace.hostFromRoomUnits
                 var params = WorldSpaceRenderer.ViewParams(
-                    worldToClip0: eyeProj * eyeView * mapping.hostFromGameWorld,
+                    worldToClip0: eye.world,
                     windowToClip0: eyeProj * eyeView * windowTransform,
                     windowFromGameWorld: mapping.windowFromGameWorld,
                     clipFrontOfWindow: !isHeadInsideWindow,
@@ -1729,9 +1986,17 @@ final class PortalCompositor: @unchecked Sendable {
                 // Clip at the game camera's near plane (100 units in front of it), not at the window plane:
                 // the ground between them pokes out of the window instead of leaving a hole at its lower edge.
                 params.frontClipZ = max(0, mapping.virtualEyeDistance - 100 * mapping.metersPerGameUnit)
+            params.flat = flatWindow
 
                 if viewDS != nil {
                     worldRenderer.encodePortalStencilMask(encoder: enc, params: params)
+                }
+                let drawParkour = { [self] in
+                if displayMode == .portal {
+                    parkourRenderer?.encode(encoder: enc, course: parkour, panel: parkourPanel, guideFrom: parkourMarioFeet, now: MachClock.nowSeconds(),
+                                            target: .init(viewProj0: eyeProj * eyeView, ampCount: 1, colorFormat: params.colorFormat,
+                                                          depthFormat: params.depthFormat, stencilFormat: params.stencilFormat))
+                }
                 }
                 let res = worldRenderer.encodeWorldAndHUD(
                     encoder: enc,
@@ -1740,8 +2005,9 @@ final class PortalCompositor: @unchecked Sendable {
                     textureStore: gameLoop.textureStore,
                     slot: slot,
                     params: params,
-                    skyViewProj0: eyeProj * skyView,
-                    drawHUD: true
+                    skyViewProj0: eye.sky,
+                    drawHUD: true,
+                    beforeRoomMario: drawParkour
                 )
                 if isBorderHighlighted || isBorderHovered {
                 worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: isBorderHighlighted ? 0.018 : 0.008,
@@ -1974,35 +2240,5 @@ final class PortalCompositor: @unchecked Sendable {
             }
             return totalDropped
         }
-    }
-}
-
-
-/// One Euro filter (Casiez et al.) for a 3D point: strong smoothing while the hand is slow (removes tracking
-/// jitter, which two-hand window gestures amplify into width and yaw wobble), little while it moves fast (no lag).
-struct OneEuroFilter3 {
-    var minCutoff: Float = 1.2     // Hz
-    var beta: Float = 0.8          // speed coefficient (1/m)
-    var dCutoff: Float = 1.0       // Hz
-    private var x: SIMD3<Float>?
-    private var dx = SIMD3<Float>.zero
-
-    private static func alpha(cutoff: Float, dt: Float) -> Float {
-        let tau = 1 / (2 * Float.pi * cutoff)
-        return 1 / (1 + tau / dt)
-    }
-
-    mutating func reset() { x = nil; dx = .zero }
-
-    mutating func filter(_ value: SIMD3<Float>, dt: Float) -> SIMD3<Float> {
-        guard let prev = x, dt > 0 else { x = value; dx = .zero; return value }
-        let rawDx = (value - prev) / dt
-        let ad = Self.alpha(cutoff: dCutoff, dt: dt)
-        dx = dx + (rawDx - dx) * ad
-        let cutoff = minCutoff + beta * simd_length(dx)
-        let a = Self.alpha(cutoff: cutoff, dt: dt)
-        let out = prev + (value - prev) * a
-        x = out
-        return out
     }
 }

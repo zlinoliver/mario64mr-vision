@@ -121,6 +121,8 @@ public struct CarryInput: Sendable {
     public var now: Double
     /// User's head position (host space). Enables line-of-sight grabbing of Mario deep inside the window.
     public var headPosition: SIMD3<Float>?
+    /// Room scale to use when Mario leaves the window instead of the window's own (parkour levels).
+    public var roomScale: Float?
 
     public init(
         windowTransform: simd_float4x4,
@@ -452,7 +454,7 @@ public final class CarryController: @unchecked Sendable {
                     // 1 -> 2: crossed in front of window plane (+hysteresis)
                     if local.z >= Self.planeHysteresisMeters {
                         activeHoldMode = 2
-                        roomSpace.metersPerGameUnit = input.mapping.metersPerGameUnit
+                        roomSpace.metersPerGameUnit = input.roomScale ?? input.mapping.metersPerGameUnit
                         didLockRoomScale = true
                     }
                 } else if activeHoldMode == 2 {

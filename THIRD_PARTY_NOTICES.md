@@ -46,3 +46,11 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 ## Nintendo
 
 Super Mario 64 and Mario are trademarks of Nintendo. This project is not affiliated with or endorsed by Nintendo.
+
+## Parkour models
+
+The `.glb` files in `assets/parkour` are free models from Sketchfab, used under the
+[Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/) license and changed
+for this project. Authors, sources and the changes made are listed in
+[assets/parkour/CREDITS.md](assets/parkour/CREDITS.md). They are fan-made models; this project is not affiliated
+with or endorsed by Nintendo.

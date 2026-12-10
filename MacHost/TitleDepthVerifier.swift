@@ -64,7 +64,9 @@ enum TitleDepthVerifier {
 
             struct Frame { var color: [UInt8]; var depth: [Float] }
 
-            func render(_ snapshot: FrameSnapshot) throws -> Frame {
+            func render(_ snapshot: FrameSnapshot, flat: Bool = false, eyeX: Float = 0) throws -> Frame {
+                var eyeView = matrix_identity_float4x4
+                eyeView.columns.3.x = -eyeX
                 var gameProj = SM64WorldMath.perspectiveRH(fovyRadians: 45 * .pi / 180, aspect: 4.0 / 3.0, near: 100, far: 20000)
                 for i in 0..<snapshot.batches.count {
                     let p = SM64WorldMath.matrixFromBridge(snapshot.projections, offset: i * 16)
@@ -82,8 +84,7 @@ enum TitleDepthVerifier {
                 let mapping = SM64WorldMath.computePortalMapping(
                     hostFromWindow: hostFromWindow, gameCamera: gameCam, firstPerspectiveProj: gameProj, windowWidth: 1.0,
                     referenceDistance: refDist)
-                var skyView = mapping.hostFromGameWorld
-                skyView.columns.3 = SIMD4<Float>(0, 0, 0, 1)
+                let eye = SM64WorldMath.eyeMatrices(proj: hostProj, view: eyeView, hostFromWindow: hostFromWindow, mapping: mapping, flat: flat)
 
                 let cDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: width, height: height, mipmapped: false)
                 cDesc.usage = [.renderTarget, .shaderRead]
@@ -111,10 +112,11 @@ enum TitleDepthVerifier {
                 pass.stencilAttachment.clearStencil = 0
 
                 let slot = snapRenderer.beginFrame(commandBuffer: cmd)
+                snapRenderer.syncTextures(snapshot: snapshot, textureStore: gameLoop.textureStore, commandBuffer: cmd)   // with mipmaps, as on device
                 let enc = cmd.makeRenderCommandEncoder(descriptor: pass)!
                 var params = WorldSpaceRenderer.ViewParams(
-                    worldToClip0: hostProj * mapping.hostFromGameWorld,
-                    windowToClip0: winToClip,
+                    worldToClip0: eye.world,
+                    windowToClip0: hostProj * eyeView * hostFromWindow,
                     windowFromGameWorld: mapping.windowFromGameWorld,
                     clipFrontOfWindow: true,
                     reverseZ: true,
@@ -127,11 +129,12 @@ enum TitleDepthVerifier {
                     windowHeight: 9.0 / 16.0
                 )
                 params.frontClipZ = max(0, mapping.virtualEyeDistance - 100 * mapping.metersPerGameUnit)
+                params.flat = flat
                 worldRenderer.encodePortalStencilMask(encoder: enc, params: params)
                 _ = worldRenderer.encodeWorldAndHUD(
                     encoder: enc, snapshot: snapshot, skyTilePaths: gameLoop.skyTilePaths,
                     textureStore: gameLoop.textureStore, slot: slot, params: params,
-                    skyViewProj0: hostProj * skyView, drawHUD: true)
+                    skyViewProj0: eye.sky, drawHUD: true)
                 worldRenderer.encodeWindowBorder(encoder: enc, params: params, thickness: 0.03)
                 enc.endEncoding()
                 if let blit = cmd.makeBlitCommandEncoder() {
@@ -249,6 +252,33 @@ enum TitleDepthVerifier {
                 let url = URL(fileURLWithPath: "build/captures/11_castle_flat_same_frame.png")
                 try? flat.renderOffscreenAndSavePNG(snapshot: castleSnap, textureStore: gameLoop.textureStore, to: url)
                 print("  saved \(url.path) (original flat game view of the same frame)")
+            }
+
+            // Flat window: moving the eye sideways only shifts the picture as a whole (no parallax, so no stereo
+            // depth either); through the portal the same move changes it. 40 px on the window plane.
+            let eyeX = 40 * 1.2 / (f * Float(height) / 2)
+            func changed(_ snap: FrameSnapshot, flat: Bool) throws -> (Float, Frame, Frame) {
+                let a = try render(snap, flat: flat), b = try render(snap, flat: flat, eyeX: eyeX)
+                var diff = 0, n = 0
+                for y in (wy0 + 3)...(wy1 - 3) {
+                    for x in max(wx0 + 3, 43)...(wx1 - 3) {
+                        let i = (y * width + x) * 4, j = i - 160
+                        n += 1
+                        if (0..<3).contains(where: { abs(Int(a.color[i + $0]) - Int(b.color[j + $0])) > 24 }) { diff += 1 }
+                    }
+                }
+                return (100 * Float(diff) / Float(n), a, b)
+            }
+            for (name, snap) in [("title", titleSnap), ("castle", castleSnap)] {
+                let (p, _, _) = try changed(snap, flat: false)
+                let (q, centre, side) = try changed(snap, flat: true)
+                var off = 0
+                for y in (wy0 + 2)...(wy1 - 2) { for x in (wx0 + 2)...(wx1 - 2) where abs(centre.depth[y * width + x] - near / 1.2) > 1e-4 { off += 1 } }
+                let ok = q < 1 && q < p && off == 0
+                print(String(format: "[flat-%@] pixels changed by moving the eye: portal %.1f%%, flat %.2f%%; off-plane depth %d -> %@", name, p, q, off, ok ? "PASS" : "FAIL"))
+                if !ok { failures += 1 }
+                savePNG(centre, "14_flat_\(name).png")
+                savePNG(side, "14_flat_\(name)_side.png")
             }
 
             print("[title-depth] Result: \(failures == 0 ? "PASSED" : "FAILED") (\(failures) failures)")

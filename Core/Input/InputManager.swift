@@ -38,25 +38,45 @@ public final class InputManager: @unchecked Sendable {
     private var pressedKeys = Set<UInt16>()
     private var shiftPressed = false
 
-    private let stickDeadzone: Float = 0.15
-    private let cStickThreshold: Float = 0.45
+    private var activeController: ObjectIdentifier?
+    private var reportedName: String?   // main queue only
+    private static let swapABKey = "MarioSwapAB"
+    private var _swapAB = UserDefaults.standard.bool(forKey: InputManager.swapABKey)
+
+    /// Called on the main queue with the controller in use (nil: none connected) when it changes.
+    public var onControllerChanged: ((String?) -> Void)?
+
+    /// Exchange jump (A) and attack (B); remembered between launches.
+    public var swapAB: Bool {
+        get { os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }; return _swapAB }
+        set {
+            os_unfair_lock_lock(&lock)
+            _swapAB = newValue
+            os_unfair_lock_unlock(&lock)
+            UserDefaults.standard.set(newValue, forKey: Self.swapABKey)
+        }
+    }
 
     public init() {
         NotificationCenter.default.addObserver(
             forName: .GCControllerDidConnect,
             object: nil,
             queue: .main
-        ) { note in
+        ) { [weak self] note in
             if let c = note.object as? GCController {
-                NSLog("[input] Controller connected: \(c.vendorName ?? "Unknown")")
+                self?.connectionChanged()
+                NSLog("[input] Controller connected: %@ (category=%@, extended=%d, layout=%@, A element shows %@)",
+                      c.vendorName ?? "Unknown", c.productCategory, c.extendedGamepad != nil ? 1 : 0,
+                      Self.layout(of: c).rawValue, c.extendedGamepad?.buttonA.sfSymbolsName ?? "n/a")
             }
         }
         NotificationCenter.default.addObserver(
             forName: .GCControllerDidDisconnect,
             object: nil,
             queue: .main
-        ) { note in
+        ) { [weak self] note in
             if let c = note.object as? GCController {
+                self?.connectionChanged()
                 NSLog("[input] Controller disconnected: \(c.vendorName ?? "Unknown")")
             }
         }
@@ -79,38 +99,81 @@ public final class InputManager: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
+    /// Main queue. Polling stops while the game is paused (cartridge closed), so report connections here too.
+    private func connectionChanged() {
+        let all = GCController.controllers()
+        let usable = all.filter { $0.extendedGamepad != nil }
+        if usable.contains(where: { ($0.vendorName ?? $0.productCategory) == reportedName }) { return }
+        if let c = usable.first {
+            report(c.vendorName ?? c.productCategory)
+        } else {
+            report(all.first.map { "\($0.vendorName ?? $0.productCategory) (not supported)" })
+        }
+    }
+
+    private func report(_ name: String?) {
+        reportedName = name
+        onControllerChanged?(name)
+    }
+
+    static func layout(of c: GCController) -> GamepadLayout {
+        GamepadMapping.layout(forName: "\(c.vendorName ?? "") \(c.productCategory)")
+    }
+
+    /// GCExtendedGamepad's A/B/X/Y are documented as diamond positions (A bottom, B right, X left, Y top).
+    /// If a controller's elements are labelled by print instead (Nintendo: the "A" element is the right
+    /// button and shows an A), undo that so the reading is always by position.
+    static func reading(of gp: GCExtendedGamepad, layout: GamepadLayout) -> GamepadReading {
+        var r = GamepadReading()
+        r.leftX = gp.leftThumbstick.xAxis.value
+        r.leftY = gp.leftThumbstick.yAxis.value
+        r.rightX = gp.rightThumbstick.xAxis.value
+        r.rightY = gp.rightThumbstick.yAxis.value
+        let byPrint = layout == .nintendo && (gp.buttonA.sfSymbolsName?.hasPrefix("a.") ?? false)
+        r.south = (byPrint ? gp.buttonB : gp.buttonA).isPressed
+        r.east = (byPrint ? gp.buttonA : gp.buttonB).isPressed
+        r.west = (byPrint ? gp.buttonY : gp.buttonX).isPressed
+        r.north = (byPrint ? gp.buttonX : gp.buttonY).isPressed
+        r.leftShoulder = gp.leftShoulder.isPressed
+        r.rightShoulder = gp.rightShoulder.isPressed
+        r.leftTrigger = gp.leftTrigger.value
+        r.rightTrigger = gp.rightTrigger.value
+        r.menu = gp.buttonMenu.isPressed
+        return r
+    }
+
+    private func pollGamepad() -> N64InputState? {
+        var pads: [(id: ObjectIdentifier, reading: GamepadReading)] = []
+        var byID: [ObjectIdentifier: GCController] = [:]
+        for c in GCController.controllers() {
+            guard let gp = c.extendedGamepad else { continue }   // e.g. a single Joy-Con: too few controls
+            let id = ObjectIdentifier(c)
+            pads.append((id, Self.reading(of: gp, layout: Self.layout(of: c))))
+            byID[id] = c
+        }
+        let chosen = GamepadMapping.select(current: activeController, readings: pads)
+        if chosen != activeController {
+            activeController = chosen
+            let name = chosen.flatMap { byID[$0] }.map { $0.vendorName ?? $0.productCategory }
+            NSLog("[input] Using controller: %@", name ?? "none")
+            if let name { DispatchQueue.main.async { [weak self] in self?.report(name) } }
+        }
+        guard let chosen, let c = byID[chosen], let pad = pads.first(where: { $0.id == chosen }) else { return nil }
+        return GamepadMapping.map(pad.reading, layout: Self.layout(of: c), swapAB: swapAB)
+    }
+
     public func poll() -> N64InputState {
         var buttons: UInt16 = 0
         var returnMario = false
         var sx: Float = 0
         var sy: Float = 0
 
-        // 1. GameController (first connected controller with extendedGamepad)
-        for controller in GCController.controllers() {
-            guard let gp = controller.extendedGamepad else { continue }
-
-            let lx = gp.leftThumbstick.xAxis.value
-            let ly = gp.leftThumbstick.yAxis.value
-            let mag = hypot(lx, ly)
-            if mag > stickDeadzone {
-                let scaled = min(1.0, (mag - stickDeadzone) / (1.0 - stickDeadzone))
-                sx = (lx / mag) * scaled
-                sy = (ly / mag) * scaled
-            }
-
-            if gp.rightThumbstick.yAxis.value > cStickThreshold { buttons |= N64Button.cUp.rawValue }
-            if gp.rightThumbstick.yAxis.value < -cStickThreshold { buttons |= N64Button.cDown.rawValue }
-            if gp.rightThumbstick.xAxis.value < -cStickThreshold { buttons |= N64Button.cLeft.rawValue }
-            if gp.rightThumbstick.xAxis.value > cStickThreshold { buttons |= N64Button.cRight.rawValue }
-
-            if gp.buttonA.isPressed { buttons |= N64Button.a.rawValue }
-            if gp.buttonB.isPressed || gp.buttonX.isPressed { buttons |= N64Button.b.rawValue }
-            if gp.leftTrigger.value > 0.3 || gp.leftShoulder.isPressed { buttons |= N64Button.z.rawValue }
-            if gp.rightTrigger.value > 0.3 || gp.rightShoulder.isPressed { buttons |= N64Button.r.rawValue }
-            if gp.buttonMenu.isPressed { buttons |= N64Button.start.rawValue }
-            // Y (Triangle on PS VR2 Sense) is unused by the N64 mapping: bring Mario back from the room.
-            returnMario = gp.buttonY.isPressed
-            break
+        // 1. GameController: the controller being used, out of all connected ones
+        if let pad = pollGamepad() {
+            buttons = pad.buttons
+            returnMario = pad.returnMario
+            sx = Float(pad.stickX) / 80
+            sy = Float(pad.stickY) / 80
         }
 
         // 2. Keyboard (macOS): WASD stick, Arrows C-buttons, J/Space=A, K=B, L=Z, Return=START, Shift=R

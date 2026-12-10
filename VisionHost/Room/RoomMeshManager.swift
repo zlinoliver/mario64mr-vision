@@ -31,6 +31,13 @@ final class RoomMeshManager: @unchecked Sendable {
     private var lastSubmitTime: Double = 0
     private var wasInteractionActive = false
     private var lastLoggedScale: Float = 0
+    /// Extra collision (parkour pieces; host space, vertices in threes), submitted with the room.
+    private var extraTriangles: [SIMD3<Float>] = []
+    private var onSubmitted: (() -> Void)?
+    /// Upward-facing room surfaces of the last submit (host space), for putting pieces on them.
+    private var _walkable: [SIMD3<Float>] = []
+    /// Other faces (walls, sides of furniture and bags): where a level cannot stand.
+    private var _sides: [SIMD3<Float>] = []
 
     private var roomSpace = RoomCoordinateSpace()
     private var userPositionHost = SIMD3<Float>(0, 1.4, 0)
@@ -175,6 +182,28 @@ final class RoomMeshManager: @unchecked Sendable {
             }
         }
         return bestPoint
+    }
+
+    /// - Parameter submitted: called once the game has a mesh with these triangles (logic thread).
+    func setExtraTriangles(_ tris: [SIMD3<Float>], submitted: (() -> Void)? = nil) {
+        os_unfair_lock_lock(&lock)
+        extraTriangles = tris
+        if let submitted { onSubmitted = submitted }
+        dirty = true
+        lastSubmitTime = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    var walkableTriangles: [SIMD3<Float>] {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return _walkable
+    }
+
+    var sideTriangles: [SIMD3<Float>] {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return _sides
     }
 
     func updateContext(roomSpace: RoomCoordinateSpace, userHostPos: SIMD3<Float>, marioInRoom: Bool,
@@ -377,8 +406,27 @@ final class RoomMeshManager: @unchecked Sendable {
             NSLog("[room] %d floor/table triangles beyond the %d cap dropped (farthest first)", droppedFloor, Self.maxTriangles)
         }
 
+        func host(_ t: CandidateTri) -> [SIMD3<Float>] {
+            [t.v0, t.v1, t.v2].map { roomSpace.roomUnitsToHost(SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z))) }
+        }
+        let walkable = selected.filter { $0.priority > 0 }.flatMap(host)
+        // All of them near the user, also those beyond the collision's cap.
+        let sides = otherTris.filter { $0.dist2 < 12 }.flatMap(host)
+        os_unfair_lock_lock(&lock)
+        _walkable = walkable
+        _sides = sides
+        let extra = extraTriangles
+        let submitted = onSubmitted
+        onSubmitted = nil
+        os_unfair_lock_unlock(&lock)
+
         var flat = [Int16]()
-        flat.reserveCapacity(selected.count * 9)
+        flat.reserveCapacity(selected.count * 9 + extra.count * 3)
+        for i in stride(from: 0, to: extra.count - 2, by: 3) {
+            let r = (0..<3).map { roomSpace.hostToRoomUnits(extra[i + $0]) }
+            guard r.allSatisfy({ max(abs($0.x), max(abs($0.y), abs($0.z))) < RoomCoordinateSpace.maxCoordUnits }) else { continue }
+            for p in r { flat.append(Int16(p.x.rounded())); flat.append(Int16(p.y.rounded())); flat.append(Int16(p.z.rounded())) }
+        }
         for t in selected {
             flat.append(t.v0.x); flat.append(t.v0.y); flat.append(t.v0.z)
             flat.append(t.v1.x); flat.append(t.v1.y); flat.append(t.v1.z)
@@ -390,6 +438,7 @@ final class RoomMeshManager: @unchecked Sendable {
         if logScale { lastLoggedScale = roomSpace.metersPerGameUnit }
 
         gameLoop.enqueueRoomMesh(flat) { surfaceCount in
+            submitted?()
             if logScale || surfaceCount >= 0 {
                 NSLog("[room] Submitted %d triangles -> %d SM64 surfaces (s_room=%.6f m/unit, coverage=±%.2f m)",
                       selected.count, surfaceCount, roomSpace.metersPerGameUnit, coverage)

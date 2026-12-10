@@ -94,6 +94,27 @@ public enum SM64WorldMath {
         )
     }
 
+    /// Flat (2D) window: projects window-local points from the game camera at (0, 0, d) onto the window plane,
+    /// so both eyes see the same picture on it, from anywhere. Depth keeps its order in a thin layer.
+    public static func flatten(virtualEyeDistance d: Float, thickness: Float = 0.015) -> simd_float4x4 {
+        simd_float4x4(SIMD4<Float>(1, 0, 0, 0), SIMD4<Float>(0, 1, 0, 0),
+                      SIMD4<Float>(0, 0, thickness, -1 / max(0.01, d)), SIMD4<Float>(0, 0, 0, 1))
+    }
+
+    /// Game world -> clip and sky directions -> clip for one eye, through the window as a portal or flat on it.
+    public static func eyeMatrices(proj: simd_float4x4, view: simd_float4x4, hostFromWindow: simd_float4x4,
+                                   mapping: PortalMapping, flat: Bool) -> (world: simd_float4x4, sky: simd_float4x4) {
+        if flat {
+            let toClip = proj * view * hostFromWindow * flatten(virtualEyeDistance: mapping.virtualEyeDistance)
+            var directions = mapping.windowFromGameWorld
+            directions.columns.3 = .zero
+            return (toClip * mapping.windowFromGameWorld, toClip * directions)
+        }
+        var sky = view * mapping.hostFromGameWorld
+        sky.columns.3 = SIMD4<Float>(0, 0, 0, 1)
+        return (proj * view * mapping.hostFromGameWorld, proj * sky)
+    }
+
     /// Mario 64 MR (device fix): reference distance (game units) that puts Mario `behindPlaneMeters`
     /// behind the window plane. With the fixed 1000-unit reference, everything nearer than 1000 units to
     /// the game camera landed in front of the window and was clipped, and the follow camera sits about
@@ -189,6 +210,9 @@ public final class WorldSpaceRenderer: @unchecked Sendable {
         /// window's lower edge showed what lies under the terrain (the castle-grounds water). The portal
         /// sets it just in front of the game camera (its near plane) so that ground pokes out instead.
         public var frontClipZ: Float = 0
+        /// Flat window: give the whole picture the depth of the window plane (the compositor reprojects by
+        /// depth, and the sky's far depth would make it swim on a flat picture).
+        public var flat = false
 
         public init(
             worldToClip0: simd_float4x4,
@@ -340,6 +364,17 @@ public final class WorldSpaceRenderer: @unchecked Sendable {
 
     /// Writes `1` into the stencil buffer across the portal window rectangle (`[-W/2, +W/2] x [-H/2, +H/2]`, `z=0`).
     public func encodePortalStencilMask(encoder: MTLRenderCommandEncoder, params: ViewParams) {
+        encodeWindowQuad(encoder: encoder, params: params, depthState: stencilWriteDepthState)
+    }
+
+    private func encodeWindowPlaneDepth(encoder: MTLRenderCommandEncoder, params: ViewParams) {
+        encoder.setDepthBias(0, slopeScale: 0, clamp: 0)
+        encodeWindowQuad(encoder: encoder, params: params, depthState: depthStencilState(
+            depthTest: false, depthWrite: true, reverseZ: params.reverseZ, useStencil: true, invertStencil: false))
+    }
+
+    /// The window rectangle without colour: only stencil or depth, as the state says.
+    private func encodeWindowQuad(encoder: MTLRenderCommandEncoder, params: ViewParams, depthState: MTLDepthStencilState) {
         let convertSRGB = (params.colorFormat == .bgra8Unorm_srgb || params.colorFormat == .rgba8Unorm_srgb)
         guard let pipe = auxPipeline(
             colorFormat: params.colorFormat,
@@ -358,7 +393,7 @@ public final class WorldSpaceRenderer: @unchecked Sendable {
         ]
         var u = QuadUniforms(windowToClip0: params.windowToClip0, windowToClip1: params.windowToClip1, color: SIMD4(0, 0, 0, 1))
         encoder.setRenderPipelineState(pipe)
-        encoder.setDepthStencilState(stencilWriteDepthState)
+        encoder.setDepthStencilState(depthState)
         encoder.setStencilReferenceValue(1)
         encoder.setCullMode(.none)
         encoder.setVertexBytes(verts, length: verts.count * MemoryLayout<SIMD3<Float>>.stride, index: 0)
@@ -429,7 +464,8 @@ public final class WorldSpaceRenderer: @unchecked Sendable {
         params: ViewParams,
         skyViewProj0: simd_float4x4?,
         skyViewProj1: simd_float4x4? = nil,
-        drawHUD: Bool = true
+        drawHUD: Bool = true,
+        beforeRoomMario: (() -> Void)? = nil
     ) -> SnapshotRenderer.EncodeResult {
         var result = SnapshotRenderer.EncodeResult()
         snapshotRenderer.syncTextures(snapshot: snapshot, textureStore: textureStore)
@@ -457,6 +493,7 @@ public final class WorldSpaceRenderer: @unchecked Sendable {
         }
 
         guard let vbuf = snapshotRenderer.uploadVertices(snapshot.vertices, slot: slot), !snapshot.batches.isEmpty else {
+            beforeRoomMario?()
             return result
         }
 
@@ -615,10 +652,17 @@ public final class WorldSpaceRenderer: @unchecked Sendable {
             )
         }
 
+        if params.flat && params.useStencil { encodeWindowPlaneDepth(encoder: encoder, params: params) }
+
+        // Things in the room that Mario's shadow falls on (it is blended over them).
+        beforeRoomMario?()
+
         // 4. Stage 3 (B5): Room-space Mario (tag==1) & shadow (tag==2) when carryMode >= 2.
         // Rendered outside portal stencil & without front-of-window clipping, writing depth for hand occlusion.
         if params.renderMarioInRoom, !roomMarioBatchIndices.isEmpty, let roomClip0 = params.roomToClip0 {
             let roomClip1 = params.roomToClip1 ?? matrix_identity_float4x4
+            encoder.setVertexBuffer(vbuf, offset: 0, index: 0)
+            encoder.setCullMode(.none)
             for i in roomMarioBatchIndices {
                 let batch = snapshot.batches[i]
                 let proj = SM64WorldMath.matrixFromBridge(snapshot.projections, offset: i * 16)
@@ -656,7 +700,9 @@ public final class WorldSpaceRenderer: @unchecked Sendable {
                 encoder.setRenderPipelineState(shader.pipeline)
                 encoder.setDepthStencilState(depthStencilState(
                     depthTest: batch.depth_test != 0,
-                    depthWrite: batch.depth_write != 0,
+                    // The shadow too: without depth the compositor shows it only in coarse tiles next to Mario
+                    // (a ragged dark square on the floor).
+                    depthWrite: batch.depth_write != 0 || (i < snapshot.tags.count && snapshot.tags[i] == 2),
                     reverseZ: params.reverseZ,
                     useStencil: false,
                     invertStencil: false
