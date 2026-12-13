@@ -8,8 +8,9 @@
 
 <p align="center"><img src="media/demo.gif" width="600" alt="Reaching into the game window on Apple Vision Pro, picking Mario up and setting him down on a real floor, where he runs around"></p>
 
-A window onto Super Mario 64 floats in your room. Look into it, play the whole game with a controller, reach in
-with your hand, pick Mario up and put him down on your real floor or table, where he runs around and jumps back in.
+Super Mario 64 floats in a window in your room. Play the whole game with a controller, reach in with your hand, pick
+Mario up and put him down on your real floor or table. There he runs around on your furniture, and you can build
+parkour courses for him or play five ready-made levels on your floor.
 
 **The app contains none of Nintendo's game: no data and no code.** You build it on your own Mac from your own
 copy of Super Mario 64 (US), and install it on your own headset. No prebuilt app is distributed: the game logic
@@ -53,8 +54,8 @@ is compiled into the app, so a prebuilt app would contain code built from the de
 ## Build and install
 
 ```bash
-git clone <this repository>
-cd <this repository>
+git clone https://github.com/zlinoliver/mario64mr-vision.git
+cd mario64mr-vision
 ./build.sh --rom "/path/to/Super Mario 64 (USA).z64" \
            --team <YOUR_TEAM_ID> \
            --bundle-prefix com.yourname.mario64mr \
@@ -89,11 +90,26 @@ and is not needed for a normal build.
 | Take Mario out | Pinch Mario, or pinch where you see him through the window, pull your hand out of the window and let go above a floor or table |
 | Pick him up again | Pinch him in the room |
 | Back into the game | **Y / Triangle**, walk him into the window, or carry him back in and let go |
-| Game levels | With Mario out in the room, **Game levels** in the launcher window: the level appears on free floor and Mario on its start. Before running, pinch any piece to move or turn the whole level. **Restart** puts Mario back on the start |
+| Game levels | Once you can control Mario in the game, pick one under **Game levels** in the launcher window: it appears on free floor and Mario is put on its start. Before running, pinch any piece to move or turn the whole level (red outline: not enough free floor). **Restart** puts Mario back on the start and the coins and bricks back in place |
 | Build a course | **Build** shows the tray: pinch a piece to take it, let go to put it down (it settles on what is below, or hangs in the air higher up), drop it on the tray to remove it. **Done** to play, **Clear** to remove everything |
-| Course rules | Leave the start flag to start the timer, collect every coin, reach the castle. Stand on a pipe to travel to the next one |
+| Course rules | Leave the start flag to start the timer, collect every coin, reach the castle. Stand on a pipe to travel to the next one (it takes at least two) |
 | Tabletop mode | **Tabletop Mode** in the launcher window (inside a level) |
 | Leave | Press the Digital Crown, or **Exit Immersive Space** |
+
+The five game levels and the free floor they need:
+
+| Level | Floor |
+|---|---|
+| 1. First Steps | 1.8 x 0.7 m |
+| 2. Brick Row | 1.7 x 0.9 m |
+| 3. Pipe Islands | 1.7 x 1.3 m |
+| 4. Sky Bridges | 2.0 x 1.2 m |
+| 5. Castle Dash | 2.0 x 1.5 m |
+
+While a level is loaded Mario has a fixed size (about 14 cm), so its jumps are always the same.
+
+To skip the cartridge and open the window directly, launch with `--skip-cartridge` or put a line `skip-cartridge` in
+`Documents/mario-env.txt`.
 
 The headset needs permission for hand tracking and world sensing the first time you use them. Scan your room
 by looking around, so that Mario has a floor to stand on.
@@ -102,7 +118,6 @@ by looking around, so that Mario has a floor to stand on.
 
 - Tabletop mode: some ground and water near the camera can be missing, showing the pedestal underneath.
 - If no table is found within a few seconds, the cartridge floats in front of you instead.
-- Launch with `--skip-cartridge` (or a `skip-cartridge` line in `Documents/mario-env.txt`) to open the window directly.
 - Title screen: the white glove cursor can sit slightly off your finger. Grabbing follows your fingertip.
 - Updating the room mesh costs some milliseconds on the game thread. While Mario is in the room it is refreshed
   every few seconds, which can cause an occasional dropped frame.
@@ -110,14 +125,13 @@ by looking around, so that Mario has a floor to stand on.
 - Not tried on a headset yet: the **Restart** button, controllers other than PlayStation VR2 Sense, and loading a
   save after collecting a star (the game saves as the original does).
 - A course you build yourself is not kept after you leave the immersive space.
-- While playing a game level Mario has a fixed size (about 14 cm), so jumps are always the same.
 
 ## How it works
 
 The game is sm64ex with Mario 64 MR's patches, compiled as a static library for visionOS. A 30 Hz game thread
 ticks it and captures each frame's draw batches. These are interpolated to the display rate and rendered with
-Metal into a Compositor Services layer: the game world is placed behind a stencil-masked window in your room,
-with reverse-Z depth written for the compositor. ARKit provides the head pose, hand skeletons, the scene mesh and
+Metal into a Compositor Services layer: the game is drawn in a stencil-masked window in your room, flat on it or
+as a world behind it, with reverse-Z depth written for the compositor. ARKit provides the head pose, hand skeletons, the scene mesh and
 planes. The room mesh is fed to the game as collision so that Mario can run on your furniture.
 See [UPSTREAM.md](UPSTREAM.md) for the pinned upstream revisions.
 

@@ -11,7 +11,7 @@ are missing keep the built-in shape. The models in this folder are free Sketchfa
 | `bridge.glb` | bridge, long side along Z | 13 x 1 x 44 cm |
 | `pipe.glb` | pipe (two of them carry Mario from one to the other) | 13 x 10 x 13 cm |
 | `bounce.glb` | bounce pad | 14 x 2 x 14 cm |
-| `coin.glb` | crystal (spins and floats by itself) | about 6 x 10 x 2 cm |
+| `coin.glb` | coin (the built-in shape is a crystal; it spins and floats by itself) | about 6 x 10 x 2 cm |
 | `start.glb` | start | 18 x 20 x 18 cm |
 | `finish.glb` | finish | about 25 x 25 x 25 cm |
 
