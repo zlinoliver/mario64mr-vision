@@ -74,6 +74,9 @@ cd mario64mr-vision
 
 Everything ROM-derived stays in `build/` (gitignored). Never commit or share it.
 
+A step-by-step install guide is also in [AVP-INSTALL.md](AVP-INSTALL.md). This port is listed in the
+[AVP Ports Index](https://github.com/edgytoast/avp-ports-index).
+
 The parkour pieces use the models in `assets/parkour` when they are there (see [its README](assets/parkour/README.md)
 for replacing them); `tools/prepare_parkour_models.py` (needs Blender) rebuilt them from the original downloads
 and is not needed for a normal build.
